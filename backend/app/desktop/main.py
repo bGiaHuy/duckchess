@@ -764,45 +764,47 @@ class DesktopMainWindow(QMainWindow):
         if current_fen:
             self._settings.setValue("game/fen", str(current_fen))
         self._best_move = None
-        self._clear_overlay()
+        self._latest_suggestions = []
+        self._latest_premove = None
         self.board.set_position(
             str(position["board_fen"]),
             last_move=position.get("last_move"),
             best_move=None,
         )
+        self._sync_overlay()
         side = "Trắng" if position.get("turn") == "white" else "Đen"
         self.turn_label.setText(f"{side} đến lượt · Nước {position.get('fullmove_number', 1)}")
 
     def _analysis_ready(self, analysis: dict[str, Any]) -> None:
-        if not self._is_player_turn():
-            return
-        suggestions = validated_analysis_suggestions(
-            str(self._position.get("fen") or ""),
-            analysis,
-        )
+        fen_str = str(self._position.get("fen") or "")
+        suggestions = validated_analysis_suggestions(fen_str, analysis)
         if suggestions is None:
             # A late Stockfish result for an older frame must never be drawn
             # over the position that is currently visible.
             return
-        fen_str = str(self._position.get("fen") or "")
-        turn = self._position.get("turn")
-        opening_key = (
-            str(self.white_opening_combo.currentData() or "")
-            if turn == "white"
-            else str(self.black_opening_combo.currentData() or "")
-        )
-        if opening_key and fen_str:
-            suggestions = apply_opening_preference(fen_str, suggestions, opening_key)
-        self._best_move = str(suggestions[0]["move"]) if suggestions else None
-        self._latest_suggestions = list(suggestions)
-        self._latest_premove = None
-        self.board.set_move_suggestions(suggestions)
         evaluation = analysis.get("evaluation")
         if evaluation is None and suggestions:
             evaluation = suggestions[0].get("evaluation")
         if isinstance(evaluation, dict):
             self._latest_evaluation = dict(evaluation)
             self.eval_bar.set_evaluation(evaluation)
+
+        if self._is_player_turn():
+            turn = self._position.get("turn")
+            opening_key = (
+                str(self.white_opening_combo.currentData() or "")
+                if turn == "white"
+                else str(self.black_opening_combo.currentData() or "")
+            )
+            if opening_key and fen_str:
+                suggestions = apply_opening_preference(fen_str, suggestions, opening_key)
+            self._best_move = str(suggestions[0]["move"]) if suggestions else None
+            self._latest_suggestions = list(suggestions)
+            self._latest_premove = None
+            self.board.set_move_suggestions(suggestions)
+        else:
+            self._best_move = None
+            self._latest_suggestions = []
         self._sync_overlay()
 
     def _premove_ready(self, fen: str, move: str, reason: str) -> None:

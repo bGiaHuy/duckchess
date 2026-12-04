@@ -255,6 +255,36 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         assert window._overlay._show_eval_bar is True
         assert window._overlay.isVisible() is True
 
+        # Transitioning to opponent's turn keeps EvalBar visible on overlay and updates its score.
+        after_e4 = chess.Board()
+        after_e4.push_uci("e2e4")
+        window._state_changed(
+            {
+                "fen": after_e4.fen(),
+                "board_fen": after_e4.board_fen(),
+                "last_move": "e2e4",
+                "turn": "black",
+                "fullmove_number": 1,
+                "game_over": False,
+            }
+        )
+        app.processEvents()
+        assert window._overlay.isVisible() is True
+        assert window._overlay._show_eval_bar is True
+        assert window._overlay._evaluation is not None
+
+        window._analysis_ready(
+            {
+                "fen": after_e4.fen(),
+                "evaluation": {"type": "cp", "value": 45},
+                "suggestions": [{"move": "e7e5", "category": "best"}],
+            }
+        )
+        app.processEvents()
+        assert window._latest_evaluation == {"type": "cp", "value": 45}
+        assert window._overlay._evaluation == {"type": "cp", "value": 45}
+        assert window._overlay._move_suggestions == []
+
         window.overlay_checkbox.setChecked(False)
         assert window._overlay.isVisible() is False
     finally:
