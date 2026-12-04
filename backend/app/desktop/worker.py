@@ -1,0 +1,1454 @@
+from __future__ import annotations
+
+import hashlib
+import queue
+import threading
+import time
+from concurrent.futures import CancelledError
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import chess
+import cv2
+import mss
+import numpy as np
+from PySide6.QtCore import QObject, Signal
+
+from app.config import Settings
+from app.engine import EngineUnavailableError, StockfishService
+from app.game import GameState, GameStateError
+from app.vision import (
+    BoardRegion,
+    CalibrationError,
+    RecognitionError,
+    TemplateRecognizer,
+)
+
+
+class DesktopWorkerSignals(QObject):
+    state_changed = Signal(dict)
+    analysis_ready = Signal(dict)
+    premove_ready = Signal(str, str, str)
+    recognition_ready = Signal(dict)
+    calibration_ready = Signal(dict)
+    region_detected = Signal(int, int, int, int)
+    orientation_changed = Signal(str)
+    status_changed = Signal(str)
+    error = Signal(str)
+    running_changed = Signal(bool)
+
+
+@dataclass(frozen=True, slots=True)
+class ScreenRegion:
+    left: int
+    top: int
+    width: int
+    height: int
+
+    def as_mss(self) -> dict[str, int]:
+        return {
+            "left": self.left,
+            "top": self.top,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerCommand:
+    kind: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisRequest:
+    fen: str
+    movetime_ms: int
+    multipv: int
+    cancelled: threading.Event
+    premove_board: chess.Board | None = None
+
+
+def find_mating_premove(
+    board: chess.Board,
+    replies: list[chess.Move],
+    cancelled: threading.Event,
+) -> chess.Move | None:
+    """Find one move that delivers mate after every legal opponent reply."""
+
+    candidates: list[chess.Move] | None = None
+    for reply in replies:
+        if cancelled.is_set():
+            return None
+        after = board.copy(stack=True)
+        after.push(reply)
+        if after.is_game_over():
+            return None
+        moves = after.generate_legal_moves() if candidates is None else candidates
+        mates: list[chess.Move] = []
+        for move in moves:
+            if candidates is not None and not after.is_legal(move):
+                continue
+            if not after.gives_check(move):
+                continue
+            after.push(move)
+            if after.is_checkmate():
+                mates.append(move)
+            after.pop()
+        if not mates:
+            return None
+        candidates = mates
+    return candidates[0] if candidates else None
+
+
+def suggest_premove(
+    engine: StockfishService, request: AnalysisRequest
+) -> tuple[str, str] | None:
+    board = request.premove_board
+    assert board is not None
+    replies = list(board.legal_moves)
+    if len(replies) != 1:
+        move = find_mating_premove(board, replies, request.cancelled)
+        if move is not None:
+            after = board.copy(stack=False)
+            after.push(replies[0])
+            return move.uci(), f"Premove {after.san(move)} · chiếu hết sau mọi nước đáp"
+        return None
+
+    reply = replies[0]
+    reply_san = board.san(reply)
+    after = board.copy(stack=True)
+    after.push(reply)
+    if after.is_game_over(claim_draw=True) or request.cancelled.is_set():
+        return None
+    result = engine.analyze_sync(
+        after.fen(),
+        movetime_ms=min(request.movetime_ms, 150),
+        multipv=1,
+        cancel_event=request.cancelled,
+    )
+    best_move = result.get("best_move")
+    if best_move:
+        move = chess.Move.from_uci(best_move)
+        if move in after.legal_moves:
+            return best_move, f"Premove {after.san(move)} · đối thủ chỉ có thể đi {reply_san}"
+    return None
+
+
+def _frame_is_stable(
+    gray: np.ndarray,
+    candidate_gray: np.ndarray,
+    stable_threshold: float,
+) -> tuple[bool, float]:
+    """Compare downscaled grayscale frames globally and per 8x8 tile.
+
+    A single pawn move on a clean digital board changes whole-board mean diff
+    by ~0.55 while changing the moved tiles by ~9.3, so checking per-tile peak
+    difference prevents mid-move animations from passing as static.
+    """
+
+    absdiff = cv2.absdiff(gray, candidate_gray)
+    difference = float(np.mean(absdiff))
+    max_tile_diff = float(
+        np.max(absdiff.reshape(8, 12, 8, 12).mean(axis=(1, 3)))
+    )
+    tile_threshold = max(2.5, stable_threshold * 1.8)
+    is_stable = difference <= stable_threshold and max_tile_diff <= tile_threshold
+    return is_stable, difference
+
+
+def _mask_region(
+    image: np.ndarray,
+    monitor: dict[str, int],
+    exclude: ScreenRegion | None,
+) -> np.ndarray:
+    """Black out an excluded window rect in monitor-local image coordinates."""
+
+    if exclude is None:
+        return image
+    x1 = max(0, exclude.left - monitor["left"])
+    y1 = max(0, exclude.top - monitor["top"])
+    x2 = min(image.shape[1], exclude.left + exclude.width - monitor["left"])
+    y2 = min(image.shape[0], exclude.top + exclude.height - monitor["top"])
+    if x2 <= x1 or y2 <= y1:
+        return image
+    masked = image.copy()
+    masked[y1:y2, x1:x2] = 0
+    return masked
+
+
+class DesktopAnalyzerWorker:
+    """Owns screen capture, recognition and Stockfish on one background thread."""
+
+    def __init__(self, config: Settings) -> None:
+        self.config = config
+        self.signals = DesktopWorkerSignals()
+        self._commands: queue.Queue[WorkerCommand] = queue.Queue()
+        self._shutdown = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="chessai-desktop-worker", daemon=True)
+        self._thread.start()
+
+    def set_region(self, region: ScreenRegion) -> None:
+        self._commands.put(WorkerCommand("region", {"region": region}))
+
+    def set_orientation(self, orientation: Literal["white", "black"]) -> None:
+        self._commands.put(
+            WorkerCommand("orientation", {"orientation": orientation})
+        )
+
+    def calibrate(self, fen: str, orientation: Literal["white", "black"]) -> None:
+        self._commands.put(
+            WorkerCommand("calibrate", {"fen": fen, "orientation": orientation})
+        )
+
+    def reset_game(
+        self, fen: str, *, orientation: Literal["white", "black"] | None = None
+    ) -> None:
+        self._commands.put(WorkerCommand("reset", {"fen": fen, "orientation": orientation}))
+
+    def start_capture(self) -> None:
+        self._commands.put(WorkerCommand("start", {}))
+
+    def pause_capture(self) -> None:
+        self._commands.put(WorkerCommand("pause", {}))
+
+    def retry_sync(self) -> None:
+        self._commands.put(WorkerCommand("retry_sync", {}))
+
+    def sync_game(self, exclude_region: ScreenRegion | None = None) -> None:
+        self._commands.put(
+            WorkerCommand("sync_game", {"exclude_region": exclude_region})
+        )
+
+    def analyze_current(self) -> None:
+        self._commands.put(WorkerCommand("analyze", {}))
+
+    def set_analysis_time(self, movetime_ms: int, *, reanalyze: bool = True) -> None:
+        self._commands.put(
+            WorkerCommand(
+                "analysis_time",
+                {
+                    "movetime_ms": max(25, min(120_000, int(movetime_ms))),
+                    "reanalyze": reanalyze,
+                },
+            )
+        )
+
+    def close(self, timeout: float = 4.0) -> None:
+        self._shutdown.set()
+        self._commands.put(WorkerCommand("shutdown", {}))
+        self._thread.join(timeout=timeout)
+
+    def _run(self) -> None:
+        recognizer = TemplateRecognizer(self.config.calibration_path)
+        game = GameState()
+        engine = StockfishService(self.config)
+        region: ScreenRegion | None = None
+        running = False
+        candidate_gray: np.ndarray | None = None
+        candidate_frame: np.ndarray | None = None
+        stable_count = 0
+        last_digest: str | None = None
+        next_capture = 0.0
+        force_resync_requested = False
+        manual_resync_key: tuple[object, ...] | None = None
+        manual_resync_count = 0
+        automatic_resync_key: tuple[object, ...] | None = None
+        automatic_resync_count = 0
+        failed_legal_sync_key: tuple[object, ...] | None = None
+        board_region: BoardRegion | None = None
+        analysis_time_ms = self.config.default_movetime_ms
+        analysis_requests: queue.Queue[AnalysisRequest | None] = queue.Queue(maxsize=1)
+        analysis_shutdown = threading.Event()
+        latest_request: AnalysisRequest | None = None
+        verified_fen: str | None = None
+
+        def reset_filter(*, clear_force_resync: bool = True) -> None:
+            nonlocal candidate_gray, candidate_frame, stable_count, last_digest
+            nonlocal force_resync_requested
+            nonlocal manual_resync_key, manual_resync_count
+            nonlocal automatic_resync_key, automatic_resync_count
+            nonlocal failed_legal_sync_key, verified_fen
+            candidate_gray = None
+            candidate_frame = None
+            stable_count = 0
+            last_digest = None
+            manual_resync_key = None
+            manual_resync_count = 0
+            automatic_resync_key = None
+            automatic_resync_count = 0
+            failed_legal_sync_key = None
+            verified_fen = None
+            if clear_force_resync:
+                force_resync_requested = False
+
+        def extract_board_frame(
+            frame: np.ndarray,
+            *,
+            force_locate: bool = False,
+        ) -> np.ndarray:
+            """Crop a cached or newly detected 8x8 board from the selection."""
+
+            nonlocal board_region
+            if board_region is not None and not force_locate:
+                if (
+                    board_region.left == 0
+                    and board_region.top == 0
+                    and abs(frame.shape[1] - frame.shape[0])
+                    <= max(4, frame.shape[1] * 0.02)
+                    and board_region.size != min(frame.shape[:2])
+                ):
+                    # Window resize or browser zoom changed a previously tight
+                    # full-board capture. Re-run localization at the new size.
+                    board_region = None
+                else:
+                    right = board_region.left + board_region.size
+                    bottom = board_region.top + board_region.size
+                    if right <= frame.shape[1] and bottom <= frame.shape[0]:
+                        cropped = board_region.crop(frame)
+                        if recognizer.board_pattern_score(cropped) >= 1.25:
+                            return cropped
+                    board_region = None
+
+            detected = recognizer.locate_board(frame)
+            if detected is None:
+                # Keep the old tight-crop workflow available for unusual,
+                # low-contrast themes. The recognizer's normal confidence and
+                # legality guards will reject a loose non-board image.
+                return frame
+            board_region = detected
+            if detected.size < min(frame.shape[:2]) * 0.90:
+                self.signals.status_changed.emit(
+                    "Đã tự tìm bàn cờ 8×8 bên trong vùng đã chọn"
+                )
+            return detected.crop(frame)
+
+        def analysis_loop() -> None:
+            try:
+                while not analysis_shutdown.is_set():
+                    request = analysis_requests.get()
+                    if request is None or analysis_shutdown.is_set():
+                        break
+                    if request.cancelled.is_set():
+                        continue
+                    try:
+                        if request.premove_board is not None:
+                            hint = suggest_premove(engine, request)
+                            if hint is not None and not request.cancelled.is_set():
+                                self.signals.premove_ready.emit(request.fen, *hint)
+                            continue
+                        result = engine.analyze_sync(
+                            request.fen,
+                            movetime_ms=request.movetime_ms,
+                            multipv=request.multipv,
+                            cancel_event=request.cancelled,
+                        )
+                        if request.cancelled.is_set():
+                            continue
+                        self.signals.analysis_ready.emit(result)
+                        self.signals.status_changed.emit("Đang theo dõi vùng màn hình")
+                    except CancelledError:
+                        continue
+                    except EngineUnavailableError as exc:
+                        if not request.cancelled.is_set():
+                            self.signals.error.emit(str(exc))
+                    except Exception as exc:
+                        if not request.cancelled.is_set():
+                            self.signals.error.emit(f"Lỗi Stockfish: {exc}")
+            finally:
+                engine.close_sync()
+
+        analysis_thread = threading.Thread(
+            target=analysis_loop,
+            name="chessai-stockfish-worker",
+            daemon=True,
+        )
+        analysis_thread.start()
+
+        def cancel_analysis() -> None:
+            nonlocal latest_request
+            if latest_request is not None:
+                latest_request.cancelled.set()
+                engine.stop_active_analysis()
+                latest_request = None
+            try:
+                analysis_requests.get_nowait()
+            except queue.Empty:
+                pass
+
+        def analyze(*, frame_verified: bool = False) -> None:
+            nonlocal latest_request, verified_fen
+            cancel_analysis()
+            snapshot = game.snapshot()
+            if frame_verified:
+                verified_fen = snapshot.fen
+            if snapshot.turn != recognizer.orientation:
+                self.signals.status_changed.emit("Chờ đối thủ đi")
+                if running and verified_fen == snapshot.fen and not snapshot.game_over:
+                    latest_request = AnalysisRequest(
+                        fen=snapshot.fen,
+                        movetime_ms=analysis_time_ms,
+                        multipv=1,
+                        cancelled=threading.Event(),
+                        premove_board=game.board_copy(),
+                    )
+                    analysis_requests.put_nowait(latest_request)
+                return
+            latest_request = AnalysisRequest(
+                fen=snapshot.fen,
+                movetime_ms=analysis_time_ms,
+                multipv=self.config.default_multipv,
+                cancelled=threading.Event(),
+            )
+            analysis_requests.put_nowait(latest_request)
+            seconds = analysis_time_ms / 1000
+            self.signals.status_changed.emit(
+                f"Stockfish đang phân tích {seconds:g} giây…"
+            )
+
+        self.signals.state_changed.emit(game.snapshot().to_dict())
+        if recognizer.calibrated:
+            self.signals.status_changed.emit(
+                "Đã nạp hiệu chỉnh cũ; bấm Đồng bộ ván đấu để tự tìm bàn cờ và bắt đầu"
+            )
+        else:
+            self.signals.status_changed.emit(
+                "Mở bàn cờ rõ trên màn hình rồi bấm Đồng bộ ván đấu"
+            )
+
+        try:
+            with mss.mss() as capturer:
+                while not self._shutdown.is_set():
+                    try:
+                        command = self._commands.get(timeout=0.02)
+                    except queue.Empty:
+                        command = None
+
+                    if command is not None:
+                        if command.kind == "shutdown":
+                            break
+                        if command.kind == "region":
+                            region = command.payload["region"]
+                            board_region = None
+                            reset_filter()
+                            self.signals.status_changed.emit(
+                                f"Đã chọn vùng {region.width}×{region.height}; hãy hiệu chỉnh hoặc bắt đầu"
+                            )
+                        elif command.kind == "orientation":
+                            orientation = command.payload["orientation"]
+                            if orientation == recognizer.orientation:
+                                continue
+                            try:
+                                recognizer.set_orientation(orientation)
+                                reset_filter()
+                                next_capture = 0.0
+                                # Direction changes only how visual squares map
+                                # to chess squares. Keep the authoritative game
+                                # instead of jumping back to the calibration
+                                # FEN every time the combo is toggled. If the
+                                # prior direction produced a bad state, the
+                                # normal stable-frame recovery will replace it
+                                # from the newly oriented live board.
+                                self.signals.state_changed.emit(
+                                    game.snapshot().to_dict()
+                                )
+                                # The position may be unchanged after rotating
+                                # the source. Recognition then reports
+                                # "unchanged" and would not otherwise request
+                                # a new engine result, leaving the best move
+                                # card blank after the UI cleared it.
+                                analyze()
+                                self.signals.status_changed.emit(
+                                    "Đã đổi hướng nhận diện; đang đọc lại bàn cờ hiện tại"
+                                    if running
+                                    else "Đã đổi hướng nhận diện; bấm Bắt đầu để đọc lại bàn cờ"
+                                )
+                            except CalibrationError as exc:
+                                self.signals.error.emit(str(exc))
+                        elif command.kind == "start":
+                            if region is None:
+                                self.signals.error.emit("Chưa chọn vùng màn hình")
+                            elif not recognizer.calibrated:
+                                self.signals.error.emit("Chưa hiệu chỉnh bộ nhận diện")
+                            else:
+                                running = True
+                                reset_filter()
+                                # Resume must inspect the board currently on
+                                # screen even when it has remained static.
+                                next_capture = 0.0
+                                self.signals.running_changed.emit(True)
+                                self.signals.status_changed.emit(
+                                    "Đang đồng bộ lại vùng màn hình…"
+                                )
+                        elif command.kind == "pause":
+                            running = False
+                            reset_filter()
+                            if latest_request is not None and latest_request.premove_board is not None:
+                                cancel_analysis()
+                            self.signals.running_changed.emit(False)
+                            self.signals.status_changed.emit("Đã tạm dừng")
+                        elif command.kind == "retry_sync":
+                            if region is None:
+                                self.signals.error.emit("Chưa chọn vùng màn hình")
+                            elif not recognizer.calibrated:
+                                self.signals.error.emit("Chưa hiệu chỉnh bộ nhận diện")
+                            else:
+                                running = True
+                                board_region = None
+                                reset_filter()
+                                cancel_analysis()
+                                # The user explicitly asked to trust the next
+                                # stable full-board reading.  A normal retry
+                                # only clears the image debounce state; it
+                                # cannot recover when several moves were
+                                # missed and the saved game history no longer
+                                # has a legal path to the board on screen.
+                                force_resync_requested = True
+                                next_capture = 0.0
+                                self.signals.running_changed.emit(True)
+                                self.signals.status_changed.emit(
+                                    "Đang thử lại: đọc toàn bộ bàn cờ và đồng bộ trạng thái…"
+                                )
+                        elif command.kind == "reset":
+                            try:
+                                snapshot = game.reset(command.payload["fen"])
+                                orientation = command.payload["orientation"]
+                                if orientation is not None:
+                                    recognizer.set_orientation(orientation)
+                                reset_filter()
+                                self.signals.state_changed.emit(snapshot.to_dict())
+                                analyze()
+                            except GameStateError as exc:
+                                self.signals.error.emit(f"FEN không hợp lệ: {exc}")
+                            except CalibrationError as exc:
+                                self.signals.error.emit(str(exc))
+                        elif command.kind == "analyze":
+                            analyze()
+                        elif command.kind == "analysis_time":
+                            analysis_time_ms = int(command.payload["movetime_ms"])
+                            if command.payload["reanalyze"]:
+                                analyze()
+                        elif command.kind == "calibrate":
+                            if region is None:
+                                self.signals.error.emit("Chưa chọn vùng màn hình")
+                                continue
+                            try:
+                                frame = extract_board_frame(
+                                    self._grab(capturer, region),
+                                    force_locate=True,
+                                )
+                                self.signals.status_changed.emit("Đang hiệu chỉnh 64 ô…")
+                                metadata = recognizer.calibrate(
+                                    frame,
+                                    command.payload["fen"],
+                                    command.payload["orientation"],
+                                )
+                                snapshot = game.reset(command.payload["fen"])
+                                reset_filter()
+                                self.signals.calibration_ready.emit(metadata)
+                                self.signals.state_changed.emit(snapshot.to_dict())
+                                self.signals.status_changed.emit("Hiệu chỉnh thành công")
+                                analyze()
+                            except (CalibrationError, RecognitionError, GameStateError) as exc:
+                                self.signals.error.emit(str(exc))
+                        elif command.kind == "sync_game":
+                            self.signals.status_changed.emit("Đang tìm bàn cờ trên màn hình…")
+                            exclude_region: ScreenRegion | None = command.payload.get("exclude_region")
+                            try:
+                                best_candidate: tuple[float, ScreenRegion, np.ndarray] | None = None
+                                for monitor, full_bgr in self._grab_monitors(capturer):
+                                    masked = _mask_region(full_bgr, monitor, exclude_region)
+                                    detected = recognizer.locate_board(masked)
+                                    if detected is None:
+                                        continue
+                                    candidate_region = ScreenRegion(
+                                        monitor["left"] + detected.left,
+                                        monitor["top"] + detected.top,
+                                        detected.size,
+                                        detected.size,
+                                    )
+                                    if best_candidate is None or detected.confidence > best_candidate[0]:
+                                        best_candidate = (
+                                            detected.confidence,
+                                            candidate_region,
+                                            detected.crop(full_bgr),
+                                        )
+
+                                if best_candidate is None and region is not None:
+                                    existing = self._grab(capturer, region)
+                                    if recognizer.board_pattern_score(existing) >= 1.8:
+                                        best_candidate = (2.0, region, existing)
+
+                                if best_candidate is None:
+                                    self.signals.error.emit(
+                                        "Không tìm thấy bàn cờ 8×8 trên màn hình. "
+                                        "Hãy mở bàn cờ rõ rồi bấm Đồng bộ ván đấu."
+                                    )
+                                    continue
+
+                                found_confidence, found_region, board_frame = best_candidate
+                                region = found_region
+                                board_region = BoardRegion(0, 0, region.width, found_confidence)
+                                self.signals.region_detected.emit(
+                                    region.left, region.top, region.width, region.height
+                                )
+
+                                starting_board = chess.Board()
+                                if recognizer.looks_like_standard_start(board_frame):
+                                    inferred_ori = recognizer.infer_orientation_from_position(
+                                        board_frame, starting_board
+                                    )
+                                    same_theme_start = False
+                                    if recognizer.calibrated and inferred_ori is None:
+                                        occ = recognizer.recognize_occupancy(board_frame)
+                                        same_theme_start = (
+                                            occ.confidence >= 0.80
+                                            and int(occ.occupied).bit_count() == 32
+                                        )
+                                    if (
+                                        not recognizer.calibrated
+                                        or inferred_ori is not None
+                                        or same_theme_start
+                                    ):
+                                        target_ori = inferred_ori or recognizer.orientation
+                                        metadata = recognizer.calibrate(
+                                            board_frame,
+                                            chess.STARTING_FEN,
+                                            target_ori,
+                                        )
+                                        snapshot = game.reset(chess.STARTING_FEN)
+                                        running = True
+                                        reset_filter()
+                                        next_capture = 0.0
+                                        self.signals.calibration_ready.emit(metadata)
+                                        self.signals.orientation_changed.emit(recognizer.orientation)
+                                        self.signals.state_changed.emit(snapshot.to_dict())
+                                        self.signals.running_changed.emit(True)
+                                        self.signals.recognition_ready.emit(
+                                            {
+                                                "status": "reset",
+                                                "confidence": metadata["confidence"],
+                                                "board_fen": snapshot.board_fen,
+                                                "move": None,
+                                                "san": None,
+                                                "moves": [],
+                                                "sans": [],
+                                                "detail": "Đã tự tìm bàn cờ và đồng bộ ván mới",
+                                            }
+                                        )
+                                        analyze(frame_verified=True)
+                                        continue
+
+                                if not recognizer.calibrated:
+                                    self.signals.error.emit(
+                                        "Chưa có mẫu quân cờ. Hãy mở bàn cờ ở vị trí xuất phát "
+                                        "(ván mới) rồi bấm Đồng bộ ván đấu để tự hiệu chỉnh."
+                                    )
+                                    continue
+
+                                with recognizer.frame_cache(board_frame):
+                                    colors = recognizer.recognize_piece_colors(board_frame)
+                                if colors.confidence >= 0.80:
+                                    upper_ranks = int(
+                                        chess.BB_RANK_6 | chess.BB_RANK_7 | chess.BB_RANK_8
+                                    )
+                                    lower_ranks = int(
+                                        chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3
+                                    )
+                                    white_high = (int(colors.white) & upper_ranks).bit_count()
+                                    white_low = (int(colors.white) & lower_ranks).bit_count()
+                                    black_low = (int(colors.black) & lower_ranks).bit_count()
+                                    black_high = (int(colors.black) & upper_ranks).bit_count()
+                                    if (
+                                        white_high >= 10
+                                        and black_low >= 10
+                                        and white_low <= 2
+                                        and black_high <= 2
+                                    ):
+                                        flipped: Literal["white", "black"] = (
+                                            "black" if recognizer.orientation == "white" else "white"
+                                        )
+                                        recognizer.set_orientation(flipped)
+                                        self.signals.orientation_changed.emit(flipped)
+
+                                running = True
+                                reset_filter()
+                                cancel_analysis()
+                                force_resync_requested = True
+                                next_capture = 0.0
+                                self.signals.running_changed.emit(True)
+                                self.signals.status_changed.emit(
+                                    "Đã tìm thấy bàn cờ — đang đồng bộ thế cờ hiện tại…"
+                                )
+                            except (OSError, CalibrationError, RecognitionError, GameStateError) as exc:
+                                self.signals.error.emit(str(exc))
+
+                    now = time.monotonic()
+                    if not running or region is None or now < next_capture:
+                        continue
+                    next_capture = now + 0.1
+
+                    try:
+                        frame = extract_board_frame(self._grab(capturer, region))
+                        small = cv2.resize(frame, (96, 96), interpolation=cv2.INTER_AREA)
+                        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+                        if candidate_gray is None:
+                            candidate_gray = gray
+                            candidate_frame = frame
+                            stable_count = 1
+                            continue
+
+                        is_stable, _difference = _frame_is_stable(
+                            gray, candidate_gray, self.config.stable_threshold
+                        )
+                        if is_stable:
+                            stable_count += 1
+                            candidate_frame = frame
+                        else:
+                            candidate_gray = gray
+                            candidate_frame = frame
+                            stable_count = 1
+                            automatic_resync_key = None
+                            automatic_resync_count = 0
+                            continue
+
+                        if stable_count < self.config.stable_frames or candidate_frame is None:
+                            continue
+
+                        digest = hashlib.blake2b(gray.tobytes(), digest_size=12).hexdigest()
+                        # An explicit retry must keep inspecting the same static
+                        # board.  Previously the digest cache discarded every
+                        # frame after the first failed attempt, so "Đồng bộ lại"
+                        # appeared frozen until another move changed the image.
+                        if (
+                            digest == last_digest
+                            and not force_resync_requested
+                            and automatic_resync_key is None
+                        ):
+                            continue
+                        last_digest = digest
+
+                        with recognizer.frame_cache(candidate_frame):
+                            recognition = recognizer.recognize(candidate_frame)
+                            occupancy = recognizer.recognize_occupancy(candidate_frame)
+                            piece_colors = recognizer.recognize_piece_colors(candidate_frame)
+                            starting_board = chess.Board()
+                            same_theme_start = (
+                                occupancy.confidence >= 0.80
+                                and int(occupancy.occupied).bit_count() == 32
+                            )
+                            visual_is_start = (
+                                recognizer.check_standard_start(candidate_frame)
+                                and (
+                                    same_theme_start
+                                    or recognizer.infer_orientation_from_position(
+                                        candidate_frame, starting_board
+                                    )
+                                    is not None
+                                )
+                            )
+                            game_is_start = (
+                                game.snapshot().board_fen == starting_board.board_fen()
+                            )
+                            recognition_is_start = (
+                                recognition.board_fen == starting_board.board_fen()
+                                and recognition.confidence
+                                >= self.config.min_recognition_confidence
+                            )
+                            colors_are_start = (
+                                int(piece_colors.white)
+                                == int(starting_board.occupied_co[chess.WHITE])
+                                and int(piece_colors.black)
+                                == int(starting_board.occupied_co[chess.BLACK])
+                            )
+                            should_reset_start = visual_is_start and (
+                                not game_is_start
+                                or not recognition_is_start
+                                or not colors_are_start
+                            )
+                            if not should_reset_start:
+                                observed_board = chess.Board(
+                                    f"{recognition.board_fen} w - - 0 1"
+                                )
+                                plausible_board = (
+                                    len(observed_board.pieces(chess.KING, chess.WHITE)) == 1
+                                    and len(observed_board.pieces(chess.KING, chess.BLACK)) == 1
+                                    and len(observed_board.pieces(chess.PAWN, chess.WHITE)) <= 8
+                                    and len(observed_board.pieces(chess.PAWN, chess.BLACK)) <= 8
+                                    and len(observed_board.piece_map()) <= 32
+                                )
+                                piece_occupancy_agrees = (
+                                    occupancy.confidence >= 0.58
+                                    and int(observed_board.occupied)
+                                    == int(occupancy.occupied)
+                                )
+                                observed_white = int(observed_board.occupied_co[chess.WHITE])
+                                observed_black = int(observed_board.occupied_co[chess.BLACK])
+                                piece_colors_agree = (
+                                    piece_colors.confidence >= 0.80
+                                    and int(piece_colors.occupied) == int(occupancy.occupied)
+                                    and int(piece_colors.white) == observed_white
+                                    and int(piece_colors.black) == observed_black
+                                )
+                                highlighted_squares = recognizer.infer_highlighted_squares(
+                                    candidate_frame
+                                )
+                                highlighted_move = (
+                                    recognizer.infer_highlighted_transition(
+                                        candidate_frame,
+                                        occupancy.occupied,
+                                        piece_colors.white,
+                                        piece_colors.black,
+                                    )
+                                    if piece_colors.confidence >= 0.65
+                                    else None
+                                )
+                                if highlighted_move is None:
+                                    highlighted_move = recognizer.infer_highlighted_move(
+                                        candidate_frame,
+                                        recognition.board_fen,
+                                    )
+
+                        # Opening detection is independent of piece classes.
+                        # Run it before the king/pawn sanity check so a damaged
+                        # template set can repair itself from a real new game.
+                        if should_reset_start:
+                            metadata = recognizer.calibrate(
+                                candidate_frame,
+                                chess.STARTING_FEN,
+                                recognizer.orientation,
+                            )
+                            snapshot = game.reset(chess.STARTING_FEN)
+                            reset_filter()
+                            self.signals.calibration_ready.emit(metadata)
+                            self.signals.state_changed.emit(snapshot.to_dict())
+                            self.signals.recognition_ready.emit(
+                                {
+                                    "status": "reset",
+                                    "confidence": metadata["confidence"],
+                                    "board_fen": snapshot.board_fen,
+                                    "move": None,
+                                    "san": None,
+                                    "moves": [],
+                                    "sans": [],
+                                    "detail": "Đã phát hiện bàn cờ khai cuộc của ván mới",
+                                }
+                            )
+                            analyze(frame_verified=True)
+                            continue
+
+                        # If all pieces already match but a previous recovery
+                        # kept the wrong side to move, the two highlighted
+                        # squares are authoritative: the piece on the occupied
+                        # highlighted square made the last move.
+                        if highlighted_move is not None:
+                            last_move_uci, moved_color = highlighted_move
+                            expected_turn = not moved_color
+                            current_board = game.board_copy()
+                            current_colors_match = (
+                                occupancy.confidence >= 0.80
+                                and piece_colors.confidence >= 0.80
+                                and int(occupancy.occupied)
+                                == int(current_board.occupied)
+                                and int(piece_colors.white)
+                                == int(current_board.occupied_co[chess.WHITE])
+                                and int(piece_colors.black)
+                                == int(current_board.occupied_co[chess.BLACK])
+                            )
+                            if current_colors_match and current_board.turn != expected_turn:
+                                try:
+                                    snapshot = game.correct_turn_from_highlight(
+                                        current_board.board_fen(),
+                                        expected_turn,
+                                        last_move_uci,
+                                    )
+                                except GameStateError:
+                                    pass
+                                else:
+                                    reset_filter()
+                                    self.signals.recognition_ready.emit(
+                                        {
+                                            "status": "resynced",
+                                            "confidence": min(
+                                                occupancy.confidence,
+                                                piece_colors.confidence,
+                                            ),
+                                            "board_fen": snapshot.board_fen,
+                                            "move": last_move_uci,
+                                            "san": None,
+                                            "moves": [last_move_uci],
+                                            "sans": [],
+                                            "detail": (
+                                                "Đã sửa lượt đi từ hai ô nước cuối"
+                                            ),
+                                        }
+                                    )
+                                    self.signals.state_changed.emit(snapshot.to_dict())
+                                    analyze(frame_verified=True)
+                                    continue
+
+                        # Manual recovery has priority over legal-move and
+                        # occupancy reconciliation.  The latter deliberately
+                        # refuses large jumps, which is exactly why the old
+                        # "Đồng bộ lại" button could remain stuck until a few
+                        # more moves happened to create a matchable path.
+                        if force_resync_requested:
+                            required_confidence = max(
+                                0.85,
+                                self.config.min_recognition_confidence,
+                            )
+                            if not plausible_board:
+                                self.signals.status_changed.emit(
+                                    "Đồng bộ lại đang chờ nhìn thấy đủ bàn cờ…"
+                                )
+                                continue
+                            if recognition.confidence < required_confidence:
+                                self.signals.status_changed.emit(
+                                    "Đồng bộ lại đang chờ ảnh rõ hơn "
+                                    f"({recognition.confidence * 100:.1f}%)…"
+                                )
+                                continue
+                            if (
+                                occupancy.confidence < 0.80
+                                or int(occupancy.occupied)
+                                != int(observed_board.occupied)
+                            ):
+                                self.signals.status_changed.emit(
+                                    "Đồng bộ lại đang xác minh các ô có quân…"
+                                )
+                                continue
+                            if not piece_colors_agree:
+                                self.signals.status_changed.emit(
+                                    "Đồng bộ lại đang xác minh màu quân…"
+                                )
+                                continue
+
+                            highlighted = highlighted_move
+                            current_turn = (
+                                chess.WHITE
+                                if game.snapshot().turn == "white"
+                                else chess.BLACK
+                            )
+                            if highlighted is not None:
+                                last_move_uci, moved_color = highlighted
+                                turn_candidates = ((not moved_color, last_move_uci),)
+                            else:
+                                # Without a last-move highlight, preserve the
+                                # known turn first.  Trying the opposite turn
+                                # only helps positions where python-chess can
+                                # prove the first choice is impossible.
+                                turn_candidates = (
+                                    (current_turn, None),
+                                    (not current_turn, None),
+                                )
+
+                            legal_sync_key = (
+                                game.snapshot().fen,
+                                recognition.board_fen,
+                                int(occupancy.occupied),
+                                highlighted_squares,
+                            )
+                            if (
+                                manual_resync_count > 0
+                                and legal_sync_key == failed_legal_sync_key
+                            ):
+                                legal_sync = None
+                            else:
+                                # First preserve the known identities, colors,
+                                # castling rights and move number whenever the live
+                                # board is still reachable through legal moves.
+                                exact_sync = game.reconcile_piece_placement(
+                                    recognition.board_fen,
+                                    max_square_mismatches=0,
+                                    highlighted_squares=highlighted_squares,
+                                    max_plies=2,
+                                )
+                                legal_sync = exact_sync
+                                if exact_sync.status not in {"advanced", "unchanged"}:
+                                    legal_sync = game.reconcile_occupancy(
+                                        occupancy.occupied,
+                                        highlighted_squares=highlighted_squares,
+                                        observed_board_fen=recognition.board_fen,
+                                        max_plies=4,
+                                        time_budget_ms=250,
+                                    )
+
+                            exact_now_matches = bool(
+                                legal_sync is not None
+                                and legal_sync.snapshot.board_fen
+                                == recognition.board_fen
+                            )
+                            if legal_sync is not None and (
+                                legal_sync.status == "advanced"
+                                or (
+                                    legal_sync.status == "unchanged"
+                                    and exact_now_matches
+                                )
+                            ):
+                                snapshot = legal_sync.snapshot
+                                reset_filter()
+                                self.signals.recognition_ready.emit(
+                                    {
+                                        "status": "resynced",
+                                        "confidence": max(
+                                            recognition.confidence,
+                                            occupancy.confidence,
+                                        ),
+                                        "board_fen": snapshot.board_fen,
+                                        "move": legal_sync.move_uci,
+                                        "san": legal_sync.move_san,
+                                        "moves": list(legal_sync.moves_uci),
+                                        "sans": list(legal_sync.moves_san),
+                                        "detail": "Đã đồng bộ bằng chuỗi nước hợp lệ",
+                                    }
+                                )
+                                self.signals.state_changed.emit(snapshot.to_dict())
+                                analyze(frame_verified=True)
+                                continue
+                            failed_legal_sync_key = legal_sync_key
+
+                            snapshot = None
+                            last_sync_error: GameStateError | None = None
+                            selected_turn: chess.Color | None = None
+                            selected_last_move: str | None = None
+                            for turn, last_move_uci in turn_candidates:
+                                try:
+                                    # Do not commit yet. A full visual replacement
+                                    # is the last manual fallback and must repeat
+                                    # identically across several stable reads.
+                                    probe = chess.Board(
+                                        f"{recognition.board_fen} "
+                                        f"{'w' if turn else 'b'} - - 0 1"
+                                    )
+                                    if not probe.is_valid():
+                                        raise GameStateError(
+                                            "Vị trí nhận diện không tạo thành một thế cờ hợp lệ"
+                                        )
+                                    selected_turn = turn
+                                    selected_last_move = last_move_uci
+                                    snapshot = game.snapshot()
+                                    break
+                                except (GameStateError, ValueError) as exc:
+                                    last_sync_error = (
+                                        exc
+                                        if isinstance(exc, GameStateError)
+                                        else GameStateError(str(exc))
+                                    )
+
+                            if snapshot is not None and selected_turn is not None:
+                                sync_key = (
+                                    recognition.board_fen,
+                                    int(occupancy.occupied),
+                                    int(piece_colors.white),
+                                    int(piece_colors.black),
+                                    selected_turn,
+                                    selected_last_move,
+                                )
+                                if sync_key == manual_resync_key:
+                                    manual_resync_count += 1
+                                else:
+                                    manual_resync_key = sync_key
+                                    manual_resync_count = 1
+
+                                if manual_resync_count < 3:
+                                    self.signals.status_changed.emit(
+                                        "Đang xác minh toàn bộ bàn cờ trước khi thay "
+                                        f"trạng thái ({manual_resync_count}/3)…"
+                                    )
+                                    continue
+                                try:
+                                    snapshot = game.resync_piece_placement(
+                                        recognition.board_fen,
+                                        turn=selected_turn,
+                                        last_move_uci=selected_last_move,
+                                    )
+                                except GameStateError as exc:
+                                    snapshot = None
+                                    last_sync_error = exc
+
+                            if snapshot is None:
+                                detail = (
+                                    str(last_sync_error)
+                                    if last_sync_error is not None
+                                    else "không xác định được lượt đi"
+                                )
+                                self.signals.status_changed.emit(
+                                    f"Chưa thể đồng bộ lại: {detail}"
+                                )
+                                continue
+
+                            synced_move = (
+                                highlighted[0]
+                                if highlighted is not None
+                                else None
+                            )
+                            reset_filter()
+                            self.signals.recognition_ready.emit(
+                                {
+                                    "status": "resynced",
+                                    "confidence": recognition.confidence,
+                                    "board_fen": snapshot.board_fen,
+                                    "move": synced_move,
+                                    "san": None,
+                                    "moves": [synced_move] if synced_move else [],
+                                    "sans": [],
+                                    "detail": (
+                                        "Đã đồng bộ lại ngay từ toàn bộ bàn cờ hiện tại"
+                                    ),
+                                }
+                            )
+                            self.signals.state_changed.emit(snapshot.to_dict())
+                            analyze(frame_verified=True)
+                            continue
+
+                        exact_vision_is_reliable = (
+                            plausible_board
+                            and piece_occupancy_agrees
+                            and recognition.confidence
+                            >= self.config.min_recognition_confidence
+                        )
+                        reconciliation = (
+                            game.reconcile_piece_placement(
+                                recognition.board_fen,
+                                # A guessed correction can silently delete a
+                                # piece and poison every later position.
+                                max_square_mismatches=0,
+                                highlighted_squares=highlighted_squares,
+                                # One move plus an immediate site/bot reply is
+                                # the normal real-time budget. A separately
+                                # bounded occupancy pass handles three fast plies.
+                                max_plies=2,
+                            )
+                            if exact_vision_is_reliable
+                            else None
+                        )
+                        exact_authoritative_match = bool(
+                            reconciliation is not None
+                            and reconciliation.snapshot.board_fen
+                            == recognition.board_fen
+                        )
+
+                        # If exact piece classification fails, follow the
+                        # occupied cells through legal chess moves. This keeps
+                        # tracking alive across piece-theme changes and avoids
+                        # a single bishop/queen/king classification poisoning
+                        # the whole game.
+                        occupancy_is_reliable = (
+                            occupancy.confidence >= 0.58
+                            and 2 <= int(occupancy.occupied).bit_count() <= 32
+                        )
+                        if (
+                            not exact_authoritative_match and occupancy_is_reliable
+                        ):
+                            occupancy_reconciliation = game.reconcile_occupancy(
+                                occupancy.occupied,
+                                highlighted_squares=highlighted_squares,
+                                observed_board_fen=recognition.board_fen,
+                                max_plies=2,
+                            )
+                            if (
+                                occupancy_reconciliation.status
+                                in {"advanced", "unchanged"}
+                            ):
+                                payload = {
+                                    "status": occupancy_reconciliation.status,
+                                    "confidence": occupancy.confidence,
+                                    "board_fen": (
+                                        occupancy_reconciliation.snapshot.board_fen
+                                    ),
+                                    "move": occupancy_reconciliation.move_uci,
+                                    "san": occupancy_reconciliation.move_san,
+                                    "moves": list(
+                                        occupancy_reconciliation.moves_uci
+                                    ),
+                                    "sans": list(
+                                        occupancy_reconciliation.moves_san
+                                    ),
+                                    "detail": occupancy_reconciliation.detail,
+                                }
+                                self.signals.recognition_ready.emit(payload)
+                                if occupancy_reconciliation.status == "advanced":
+                                    self.signals.state_changed.emit(
+                                        occupancy_reconciliation.snapshot.to_dict()
+                                    )
+                                    analyze(frame_verified=True)
+                                continue
+
+                        # Some themes make piece classes unusable while the
+                        # independent occupied/empty reader remains clear. A
+                        # highlighted final move keeps this one-time three-ply
+                        # catch-up bounded and avoids waiting on an impossible
+                        # exact-piece recovery key.
+                        legal_sync_key = (
+                            game.snapshot().fen,
+                            recognition.board_fen,
+                            int(occupancy.occupied),
+                            highlighted_squares,
+                        )
+                        if (
+                            occupancy_is_reliable
+                            and highlighted_squares is not None
+                            and not (
+                                automatic_resync_count > 0
+                                and legal_sync_key == failed_legal_sync_key
+                            )
+                        ):
+                            deep_occupancy = game.reconcile_occupancy(
+                                occupancy.occupied,
+                                highlighted_squares=highlighted_squares,
+                                observed_board_fen=recognition.board_fen,
+                                max_plies=3,
+                                time_budget_ms=75,
+                            )
+                            if deep_occupancy.status == "advanced":
+                                reset_filter()
+                                self.signals.recognition_ready.emit(
+                                    {
+                                        "status": "advanced",
+                                        "confidence": occupancy.confidence,
+                                        "board_fen": deep_occupancy.snapshot.board_fen,
+                                        "move": deep_occupancy.move_uci,
+                                        "san": deep_occupancy.move_san,
+                                        "moves": list(deep_occupancy.moves_uci),
+                                        "sans": list(deep_occupancy.moves_san),
+                                        "detail": "Đã bắt kịp chuỗi 3 nước bằng các ô có quân",
+                                    }
+                                )
+                                self.signals.state_changed.emit(
+                                    deep_occupancy.snapshot.to_dict()
+                                )
+                                analyze(frame_verified=True)
+                                continue
+                            failed_legal_sync_key = legal_sync_key
+
+                        # If several moves were missed, legal reconciliation
+                        # can no longer reach the visible board within its
+                        # deliberately small real-time budget. Recover directly
+                        # only after three independent readers agree on every
+                        # occupied square and every piece colour, the last-move
+                        # highlight supplies the turn, and the exact same result
+                        # remains stable for five complete reads. This restores
+                        # automatic catch-up without letting one bad silhouette
+                        # (for example a white knight read as a black pawn)
+                        # poison the authoritative game state.
+                        required_resync_confidence = max(
+                            0.85,
+                            self.config.min_recognition_confidence,
+                        )
+                        automatic_candidate_is_safe = (
+                            not exact_authoritative_match
+                            and plausible_board
+                            and recognition.confidence >= required_resync_confidence
+                            and occupancy.confidence >= 0.80
+                            and piece_occupancy_agrees
+                            and piece_colors_agree
+                            and highlighted_move is not None
+                        )
+                        if automatic_candidate_is_safe:
+                            assert highlighted_move is not None
+                            last_move_uci, moved_color = highlighted_move
+                            inferred_turn = not moved_color
+                            try:
+                                probe = chess.Board(
+                                    f"{recognition.board_fen} "
+                                    f"{'w' if inferred_turn else 'b'} - - 0 1"
+                                )
+                                candidate_is_valid = probe.is_valid()
+                            except ValueError:
+                                candidate_is_valid = False
+
+                            if candidate_is_valid:
+                                candidate_key = (
+                                    recognition.board_fen,
+                                    int(occupancy.occupied),
+                                    int(piece_colors.white),
+                                    int(piece_colors.black),
+                                    inferred_turn,
+                                    last_move_uci,
+                                )
+                                if candidate_key == automatic_resync_key:
+                                    automatic_resync_count += 1
+                                else:
+                                    automatic_resync_key = candidate_key
+                                    automatic_resync_count = 1
+
+                                if automatic_resync_count >= 5:
+                                    snapshot = game.resync_piece_placement(
+                                        recognition.board_fen,
+                                        turn=inferred_turn,
+                                        last_move_uci=last_move_uci,
+                                    )
+                                    reset_filter()
+                                    self.signals.recognition_ready.emit(
+                                        {
+                                            "status": "resynced",
+                                            "confidence": min(
+                                                recognition.confidence,
+                                                occupancy.confidence,
+                                                piece_colors.confidence,
+                                            ),
+                                            "board_fen": snapshot.board_fen,
+                                            "move": last_move_uci,
+                                            "san": None,
+                                            "moves": [last_move_uci],
+                                            "sans": [],
+                                            "detail": (
+                                                "Đã tự đồng bộ lại từ toàn bộ bàn cờ "
+                                                "sau 5 lần xác minh độc lập"
+                                            ),
+                                        }
+                                    )
+                                    self.signals.state_changed.emit(snapshot.to_dict())
+                                    analyze(frame_verified=True)
+                                    continue
+
+                                self.signals.status_changed.emit(
+                                    "Đang tự xác minh toàn bộ bàn cờ "
+                                    f"({automatic_resync_count}/5)…"
+                                )
+                                continue
+
+                        automatic_resync_key = None
+                        automatic_resync_count = 0
+
+                        if not exact_authoritative_match and occupancy_is_reliable:
+                            desync_status = (
+                                "Không thể nối vị trí hiện tại bằng nước hợp lệ; "
+                                "hãy bấm Đồng bộ ván đấu"
+                            )
+                            if (
+                                game.snapshot().fullmove_number <= 3
+                                and plausible_board
+                                and piece_colors_agree
+                            ):
+                                upper_ranks = int(
+                                    chess.BB_RANK_6 | chess.BB_RANK_7 | chess.BB_RANK_8
+                                )
+                                lower_ranks = int(
+                                    chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3
+                                )
+                                white_high = (int(piece_colors.white) & upper_ranks).bit_count()
+                                white_low = (int(piece_colors.white) & lower_ranks).bit_count()
+                                black_low = (int(piece_colors.black) & lower_ranks).bit_count()
+                                black_high = (int(piece_colors.black) & upper_ranks).bit_count()
+                                if (
+                                    white_high > white_low
+                                    and black_low > black_high
+                                    and (white_high + black_low) >= 8
+                                ):
+                                    desync_status = (
+                                        "Không thể nối vị trí hiện tại (có thể đang chọn nhầm hướng "
+                                        "Trắng/Đen ở dưới); hãy kiểm tra hướng bàn cờ hoặc bấm Đồng bộ ván đấu"
+                                    )
+                            self.signals.recognition_ready.emit(
+                                {
+                                    "status": "desynced",
+                                    "confidence": occupancy.confidence,
+                                    "board_fen": game.snapshot().board_fen,
+                                    "move": None,
+                                    "san": None,
+                                    "moves": [],
+                                    "sans": [],
+                                    "detail": (
+                                        "Không thể nối hình hiện tại với lịch sử bằng "
+                                        "chuỗi nước hợp lệ"
+                                    ),
+                                }
+                            )
+                            self.signals.status_changed.emit(desync_status)
+                            continue
+
+                        if not plausible_board:
+                            self.signals.recognition_ready.emit(
+                                {
+                                    "status": "occluded",
+                                    "confidence": recognition.confidence,
+                                    "board_fen": recognition.board_fen,
+                                    "move": None,
+                                    "san": None,
+                                    "moves": [],
+                                    "sans": [],
+                                    "detail": "Không nhìn thấy đầy đủ bàn cờ",
+                                }
+                            )
+                            self.signals.status_changed.emit(
+                                "Không nhìn thấy đầy đủ bàn cờ; hãy đưa bàn cờ ra trước và không che vùng đã chọn"
+                            )
+                            continue
+
+                        # Quality checks must happen before a mutating game-state
+                        # reconciliation.  The previous order let a low-quality
+                        # frame advance the hidden state and only rejected its UI
+                        # update afterwards, which caused later pieces/arrows to
+                        # jump to seemingly unrelated squares.
+                        if not exact_vision_is_reliable:
+                            self.signals.status_changed.emit(
+                                f"Độ tin cậy thấp: {recognition.confidence * 100:.1f}%"
+                            )
+                            continue
+
+                        assert reconciliation is not None
+                        if (
+                            recognition.confidence < self.config.min_recognition_confidence
+                            and reconciliation.status not in {"advanced", "unchanged"}
+                        ):
+                            self.signals.status_changed.emit(
+                                f"Độ tin cậy thấp: {recognition.confidence * 100:.1f}%"
+                            )
+                            continue
+                        payload = {
+                            "status": reconciliation.status,
+                            "confidence": recognition.confidence,
+                            # Report the authoritative board. Emitting a rejected
+                            # visual guess here made the UI/tests briefly expose
+                            # a position that the game state had never accepted.
+                            "board_fen": reconciliation.snapshot.board_fen,
+                            "move": reconciliation.move_uci,
+                            "san": reconciliation.move_san,
+                            "moves": list(reconciliation.moves_uci),
+                            "sans": list(reconciliation.moves_san),
+                            "detail": reconciliation.detail,
+                        }
+                        self.signals.recognition_ready.emit(payload)
+                        if reconciliation.status == "advanced":
+                            self.signals.state_changed.emit(reconciliation.snapshot.to_dict())
+                            analyze(frame_verified=True)
+                        elif (
+                            reconciliation.status == "unchanged"
+                            and exact_authoritative_match
+                            and reconciliation.snapshot.turn != recognizer.orientation
+                            and verified_fen != reconciliation.snapshot.fen
+                        ):
+                            # The first verified frame after starting or resuming
+                            # may show a position whose pieces have not moved.
+                            analyze(frame_verified=True)
+                        elif reconciliation.status == "rejected":
+                            self.signals.status_changed.emit(
+                                "Hình đã đổi nhưng chưa khớp một nước hợp lệ"
+                            )
+                    except (OSError, CalibrationError, RecognitionError, GameStateError) as exc:
+                        self.signals.error.emit(f"Lỗi nhận diện: {exc}")
+                        time.sleep(0.2)
+        except Exception as exc:
+            self.signals.error.emit(f"Không thể khởi tạo chụp màn hình: {exc}")
+        finally:
+            analysis_shutdown.set()
+            cancel_analysis()
+            analysis_requests.put_nowait(None)
+            analysis_thread.join(timeout=2.0)
+            self.signals.running_changed.emit(False)
+
+    @staticmethod
+    def _grab(capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
+        bgra = np.asarray(capturer.grab(region.as_mss()))
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+
+    @staticmethod
+    def _grab_monitors(capturer: mss.mss) -> list[tuple[dict[str, int], np.ndarray]]:
+        monitors: list[tuple[dict[str, int], np.ndarray]] = []
+        for monitor in capturer.monitors[1:]:
+            bgra = np.asarray(capturer.grab(monitor))
+            monitors.append((dict(monitor), cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)))
+        return monitors
+

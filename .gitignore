@@ -1,0 +1,29 @@
+# Python & virtual environments
+.venv/
+.venv-package/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local calibration, debug captures, and logs
+backend/data/*.png
+backend/data/debug-monitors-now/
+backend/data/calibration/*.npz
+backend/data/calibration/*.json
+backend/data/logs/
+*.log
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Build, packaging, and local backups
+build/
+dist/
+backups/
+release/
+tools/stockfish/
+.env
+desktop-preview*.png
