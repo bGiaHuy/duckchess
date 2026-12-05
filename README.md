@@ -22,7 +22,7 @@
 
 Không cần cài Python hay cấu hình phức tạp — chỉ cần 3 bước:
 
-1. Truy cập mục **[Releases (Bản phát hành mới nhất)](https://github.com/ontarikiss1612005-source/duckchess/releases/latest)** và tải file **`duckchess-Setup.exe`**.
+1. Truy cập mục **[Releases (Bản phát hành mới nhất)](https://github.com/duckconvitt/duckchess/releases/latest)** và tải file **`duckchess-Setup.exe`**.
 2. Mở file vừa tải để cài đặt *(nếu Windows hiện thông báo bảo vệ SmartScreen, bấm **More info** → **Run anyway**)*.
 3. Mở biểu tượng **duckchess** ngoài màn hình Desktop và sử dụng ngay!
 
