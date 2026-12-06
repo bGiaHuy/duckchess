@@ -7,7 +7,6 @@ from PySide6.QtWidgets import QApplication
 from app.desktop.main import validated_analysis_moves, validated_analysis_suggestions
 from app.desktop.widgets import ChessBoardWidget
 
-
 def test_analysis_for_previous_position_is_never_drawn_on_current_board() -> None:
     previous = chess.Board()
     current = previous.copy(stack=False)
@@ -20,7 +19,6 @@ def test_analysis_for_previous_position_is_never_drawn_on_current_board() -> Non
     }
 
     assert validated_analysis_moves(current.fen(), stale) is None
-
 
 def test_analysis_keeps_only_unique_legal_moves_for_exact_fen() -> None:
     board = chess.Board("4k3/8/8/8/8/3Q4/8/4K3 w - - 0 1")
@@ -37,7 +35,6 @@ def test_analysis_keeps_only_unique_legal_moves_for_exact_fen() -> None:
     }
 
     assert validated_analysis_moves(board.fen(), analysis) == ["d3b5", "d3a6"]
-
 
 def test_structured_suggestions_keep_categories_and_reject_bad_entries() -> None:
     board = chess.Board("4k3/8/8/8/8/3Q4/8/4K3 w - - 0 1")
@@ -61,7 +58,6 @@ def test_structured_suggestions_keep_categories_and_reject_bad_entries() -> None
     ]
     assert suggestions[1]["loss_cp"] == 40
 
-
 def test_widget_accepts_four_suggestions_and_enables_brilliant_sparkles() -> None:
     app = QApplication.instance() or QApplication([])
     widget = ChessBoardWidget()
@@ -78,7 +74,6 @@ def test_widget_accepts_four_suggestions_and_enables_brilliant_sparkles() -> Non
     assert widget._candidate_moves == ["e2e4", "d2d4", "c2c4", "g1f3"]
     assert widget._sparkle_timer.isActive()
     assert "Xanh dương !!" in widget.toolTip()
-
 
 def test_premove_paints_red_squares_and_arrow_until_the_position_changes() -> None:
     app = QApplication.instance() or QApplication([])
@@ -99,13 +94,11 @@ def test_premove_paints_red_squares_and_arrow_until_the_position_changes() -> No
     board.set_position("4K3/5P2/8/8/8/8/1Q6/4k3", last_move="d1e1")
     assert colors() == (False, False, False)
 
-
 def test_arrow_coordinates_map_qb5_and_a7_to_distinct_correct_cells() -> None:
     assert ChessBoardWidget._square_grid_position("b5", "white") == (1, 3)
     assert ChessBoardWidget._square_grid_position("a7", "white") == (0, 1)
     assert ChessBoardWidget._square_grid_position("b5", "black") == (6, 4)
     assert ChessBoardWidget._square_grid_position("a7", "black") == (7, 6)
-
 
 def test_every_square_maps_bijectively_in_both_orientations() -> None:
     white = {
@@ -120,7 +113,6 @@ def test_every_square_maps_bijectively_in_both_orientations() -> None:
     expected = {(column, row) for column in range(8) for row in range(8)}
     assert white == expected
     assert black == expected
-
 
 def test_qb5_arrow_is_rendered_at_b5_and_not_a7() -> None:
     app = QApplication.instance() or QApplication([])
@@ -153,7 +145,6 @@ def test_qb5_arrow_is_rendered_at_b5_and_not_a7() -> None:
         assert contains_arrow_green(image, "b5", orientation)
         assert not contains_arrow_green(image, "a7", orientation)
 
-
 def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
     tmp_path,
     monkeypatch,
@@ -173,6 +164,8 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         def __init__(self, _config) -> None:
             from app.desktop.worker import DesktopWorkerSignals
             self.signals = DesktopWorkerSignals()
+            self.elo_calls: list[tuple[int | None, bool]] = []
+            self.sync_calls: list[object] = []
 
         def set_analysis_time(self, *_args, **_kwargs) -> None:
             pass
@@ -182,6 +175,12 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
 
         def reset_game(self, *_args, **_kwargs) -> None:
             pass
+
+        def set_analysis_elo(self, elo, *, reanalyze=True) -> None:
+            self.elo_calls.append((elo, reanalyze))
+
+        def sync_game(self, exclude_region=None) -> None:
+            self.sync_calls.append(exclude_region)
 
         def close(self) -> None:
             pass
@@ -208,14 +207,27 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
         assert window._settings_dialog is not None
         assert window.analysis_time_combo.parent() is not window
         assert window.move_count_combo.parent() is not window
-        assert window.orientation_combo.parent() is not window
+        assert not hasattr(window, "orientation_combo")
         assert window.overlay_checkbox.isChecked() is True
         assert window.eval_bar_checkbox.isChecked() is True
         assert window.eval_bar.isHidden() is False
         assert window.play_tab.eval_bar.isHidden() is False
         assert window.white_opening_combo.currentData() == ""
         assert window.black_opening_combo.currentData() == ""
+        assert window.white_opening_combo.count() >= 20
+        assert window.black_opening_combo.count() >= 20
         assert window.arrow_opacity_slider.value() == 90
+
+        assert window.realtime_elo_slider.value() == 3200
+        assert window.realtime_elo_label.text() == "Tối đa"
+
+        window.realtime_elo_slider.setValue(1650)
+        assert window.realtime_elo_label.text() == "1650"
+        assert (1650, True) in window._worker.elo_calls
+
+        window.realtime_elo_slider.setValue(3200)
+        assert window.realtime_elo_label.text() == "Tối đa"
+        assert (None, True) in window._worker.elo_calls
 
         window.arrow_opacity_slider.setValue(50)
         assert window.board._arrow_opacity == 0.5
@@ -237,6 +249,8 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
             "apply_fen_button",
             "analyze_button",
             "region_label",
+            "demo_record_checkbox",
+            "orientation_combo",
         ):
             assert not hasattr(window, legacy_attr)
 
@@ -287,8 +301,13 @@ def test_desktop_main_window_exposes_single_sync_button_without_legacy_controls(
 
         window.overlay_checkbox.setChecked(False)
         assert window._overlay.isVisible() is False
+
+        minimized_calls: list[bool] = []
+        monkeypatch.setattr(window, "showMinimized", lambda: minimized_calls.append(True))
+        window.sync_button.click()
+        assert minimized_calls == [True]
+        assert window._worker.sync_calls == [None]
     finally:
         window.close()
         window.deleteLater()
         app.processEvents()
-

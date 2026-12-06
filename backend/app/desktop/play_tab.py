@@ -423,17 +423,48 @@ def _recognize_board_image(
         board_frame = image
 
     starting_board = chess.Board()
+    opening = recognizer.infer_opening_position(board_frame, max_plies=4)
+    if opening is not None:
+        already_matches = False
+        if recognizer.calibrated:
+            try:
+                recognizer._orientation = opening.orientation
+                probe_rec = recognizer.recognize(board_frame)
+                already_matches = (
+                    probe_rec.board_fen == opening.board_fen
+                    and probe_rec.confidence >= 0.88
+                )
+            except RecognitionError:
+                already_matches = False
+        if not already_matches:
+            metadata = recognizer.calibrate(
+                board_frame,
+                opening.fen,
+                opening.orientation,
+            )
+            orientation: Literal["white", "black"] = str(metadata["orientation"])  # type: ignore[assignment]
+            confidence = float(metadata["confidence"])
+        else:
+            orientation = opening.orientation
+            confidence = probe_rec.confidence
+        parsed = chess.Board(opening.fen)
+        return {
+            "fen": parsed.fen(),
+            "board_fen": parsed.board_fen(),
+            "orientation": orientation,
+            "last_move": opening.moves_uci[-1] if opening.moves_uci else None,
+            "confidence": confidence,
+            "turn": "white" if parsed.turn == chess.WHITE else "black",
+        }
+
     if recognizer.looks_like_standard_start(board_frame):
         inferred_ori = recognizer.infer_orientation_from_position(
             board_frame, starting_board
         )
-        orientation: Literal["white", "black"] = inferred_ori or preferred_orientation
-        if not recognizer.calibrated:
-            metadata = recognizer.calibrate(board_frame, chess.STARTING_FEN, orientation)
-            orientation = str(metadata["orientation"])  # type: ignore[assignment]
-            confidence = float(metadata["confidence"])
-        else:
-            confidence = 0.99
+        orientation = inferred_ori or preferred_orientation
+        metadata = recognizer.calibrate(board_frame, chess.STARTING_FEN, orientation)
+        orientation = str(metadata["orientation"])  # type: ignore[assignment]
+        confidence = float(metadata["confidence"])
         return {
             "fen": chess.STARTING_FEN,
             "board_fen": starting_board.board_fen(),
@@ -443,9 +474,11 @@ def _recognize_board_image(
             "turn": "white",
         }
 
+    recognizer.select_best_theme(board_frame)
+
     if not recognizer.calibrated:
         raise RecognitionError(
-            "Chưa có mẫu quân cờ. Hãy mở bàn cờ xuất phát (ván mới) rồi chụp hoặc đồng bộ lần đầu ở tab Theo dõi."
+            "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ ở đầu ván (0–2 nước đầu) rồi chụp hoặc đồng bộ lần đầu."
         )
 
     recognizer._orientation = preferred_orientation

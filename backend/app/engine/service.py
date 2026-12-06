@@ -286,6 +286,7 @@ class StockfishService:
 
         if len(lines) < 2 or not lines[0].get("move"):
             return "best", None
+
         depth = min(
             int(lines[0].get("depth") or 0),
             int(lines[1].get("depth") or 0),
@@ -301,24 +302,25 @@ class StockfishService:
         if top_score is None or second_score is None:
             return "best", None
 
-        if top_score >= 90_000 and second_score < 90_000:
-            return "brilliant", "Nước duy nhất tạo chuỗi chiếu hết bắt buộc"
-
-        gap = top_score - second_score
-        decisive_swing = (
-            (top_score >= 100 and second_score <= 0)
-            or (top_score >= 0 and second_score <= -150)
+        sacrifice = cls._is_sacrifice(
+            board,
+            str(lines[0]["move"]),
+            lines[0].get("pv") or [],
         )
-        forcing = cls._is_forcing_line(board, lines[0].get("pv") or [])
-        sacrifice = cls._is_sacrifice(board, str(lines[0]["move"]))
+        if not sacrifice:
+            return "best", None
 
-        if decisive_swing and gap >= 150 and (forcing or sacrifice):
-            reason = (
-                "Hy sinh chính xác tạo khác biệt quyết định"
-                if sacrifice
-                else "Nước duy nhất mở chuỗi bắt buộc quyết định"
-            )
-            return "brilliant", reason
+        if top_score >= 90_000 and second_score < 90_000:
+            return "brilliant", "Thí quân ép chiếu hết bắt buộc"
+
+        if top_score >= -15 and second_score < 400:
+            if top_score >= 80 and (
+                top_score - second_score >= 60 or second_score <= 30
+            ):
+                return "brilliant", "Thí quân chính xác tạo ưu thế quyết định"
+            if top_score >= -15 and second_score <= -150:
+                return "brilliant", "Thí quân thiên tài cứu ván cờ"
+
         return "best", None
 
     @classmethod
@@ -358,10 +360,12 @@ class StockfishService:
                 not has_brilliant
                 and len(top) < 3
                 and 0 < index
-                and loss <= 35
+                and loss <= 25
                 and score is not None and score >= 100
+                and best_score is not None
+                and best_score < 600
                 and int(line.get("depth") or 0) >= 14
-                and cls._is_sacrifice(board, move)
+                and cls._is_sacrifice(board, move, line.get("pv") or [])
                 and cls._is_forcing_line(board, line.get("pv") or [])
             ):
                 category, reason = "brilliant", "Hy sinh buộc, gần như ngang nước máy tốt nhất"
@@ -406,16 +410,11 @@ class StockfishService:
         return value * sign
 
     @staticmethod
-    def _is_sacrifice(board: chess.Board, move_uci: str) -> bool:
-        try:
-            move = chess.Move.from_uci(move_uci)
-        except ValueError:
-            return False
-        if move not in board.legal_moves:
-            return False
-        piece = board.piece_at(move.from_square)
-        if piece is None:
-            return False
+    def _is_sacrifice(
+        board: chess.Board,
+        move_uci: str,
+        pv: list[str] | None = None,
+    ) -> bool:
         values = {
             chess.PAWN: 1,
             chess.KNIGHT: 3,
@@ -424,18 +423,83 @@ class StockfishService:
             chess.QUEEN: 9,
             chess.KING: 20,
         }
+        try:
+            move = chess.Move.from_uci(move_uci)
+        except ValueError:
+            return False
+        if move not in board.legal_moves:
+            return False
+
+        piece = board.piece_at(move.from_square)
+        if piece is None or piece.piece_type in (chess.PAWN, chess.KING):
+            return False
+
+        mover = board.turn
         captured = board.piece_at(move.to_square)
         captured_value = values.get(captured.piece_type, 0) if captured else 0
-        moved_value = values.get(piece.piece_type, 0)
-        if moved_value < captured_value + 2:
-            return False
+        moved_value = values[piece.piece_type]
 
         after = board.copy(stack=False)
         after.push(move)
-        return any(
-            reply.to_square == move.to_square and after.is_capture(reply)
-            for reply in after.legal_moves
+        if after.is_checkmate():
+            return False
+
+        replies = list(after.legal_moves)
+        direct_candidate = (
+            moved_value >= 3
+            and (moved_value - captured_value >= 2 or captured_value == 0)
         )
+        if direct_candidate:
+            for reply in replies:
+                if reply.to_square != move.to_square or not after.is_capture(reply):
+                    continue
+                attacker = after.piece_at(reply.from_square)
+                attacker_value = values.get(attacker.piece_type, 99) if attacker else 99
+                if (
+                    not after.is_attacked_by(mover, move.to_square)
+                    or (
+                        attacker_value < moved_value
+                        and moved_value - captured_value - attacker_value >= -1
+                    )
+                ):
+                    return True
+
+        for square, victim in after.piece_map().items():
+            if victim.color != mover or square == move.to_square:
+                continue
+            victim_value = values.get(victim.piece_type, 0)
+            if victim_value < 3 or captured_value >= victim_value - 1:
+                continue
+            if not any(
+                reply.to_square == square
+                and after.is_capture(reply)
+                and (
+                    not after.is_attacked_by(mover, square)
+                    or (
+                        (attacker := after.piece_at(reply.from_square)) is not None
+                        and values.get(attacker.piece_type, 99) <= victim_value - 2
+                    )
+                )
+                for reply in replies
+            ):
+                continue
+
+            saved_before = False
+            for alternative in board.legal_moves:
+                if alternative == move:
+                    continue
+                position = board.copy(stack=False)
+                position.push(alternative)
+                if not any(
+                    response.to_square == square and position.is_capture(response)
+                    for response in position.legal_moves
+                ):
+                    saved_before = True
+                    break
+            if saved_before:
+                return True
+
+        return False
 
     @staticmethod
     def _is_forcing_line(board: chess.Board, pv: list[str]) -> bool:

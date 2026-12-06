@@ -6,7 +6,7 @@ from typing import Any
 
 import chess
 import mss
-from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, Qt, Signal
+from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QFont, QGuiApplication, QIcon, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -222,6 +222,11 @@ class DesktopMainWindow(QMainWindow):
         self._latest_suggestions: list[dict[str, Any]] = []
         self._latest_premove: tuple[str, str] | None = None
         self._latest_evaluation: dict[str, object] | None = None
+        self._current_orientation: str = "white"
+        self._minimized_for_sync = False
+        self._elo_debounce_timer = QTimer(self)
+        self._elo_debounce_timer.setSingleShot(True)
+        self._elo_debounce_timer.setInterval(120)
 
         self._build_ui()
         self._connect_signals()
@@ -294,6 +299,27 @@ class DesktopMainWindow(QMainWindow):
         controls_layout = QVBoxLayout(controls)
         controls_layout.setContentsMargins(12, 10, 12, 11)
         controls_layout.setSpacing(8)
+
+        elo_row = QHBoxLayout()
+        elo_caption = QLabel("MỨC ELO")
+        elo_caption.setObjectName("eyebrow")
+        self.realtime_elo_slider = QSlider(Qt.Orientation.Horizontal)
+        self.realtime_elo_slider.setRange(1320, 3200)
+        self.realtime_elo_slider.setSingleStep(50)
+        self.realtime_elo_slider.setPageStep(100)
+        self.realtime_elo_slider.setValue(3200)
+        self.realtime_elo_slider.setToolTip(
+            "Giới hạn sức mạnh gợi ý theo mức Elo để giảng dạy (kéo kịch phải = Tối đa)."
+        )
+        self.realtime_elo_label = QLabel("Tối đa")
+        self.realtime_elo_label.setMinimumWidth(58)
+        self.realtime_elo_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        elo_row.addWidget(elo_caption)
+        elo_row.addWidget(self.realtime_elo_slider, 1)
+        elo_row.addWidget(self.realtime_elo_label)
+        controls_layout.addLayout(elo_row)
 
         self.sync_button = QPushButton("↻ Đồng bộ ván đấu")
         self.sync_button.setObjectName("accentButton")
@@ -382,20 +408,6 @@ class DesktopMainWindow(QMainWindow):
         move_count_row.addWidget(self.move_count_combo, 1)
         card_layout.addLayout(move_count_row)
 
-        orientation_row = QHBoxLayout()
-        orientation_caption = QLabel("BÊN PHÂN TÍCH")
-        orientation_caption.setObjectName("eyebrow")
-        self.orientation_combo = QComboBox()
-        self.orientation_combo.addItem("Trắng ở dưới", "white")
-        self.orientation_combo.addItem("Đen ở dưới", "black")
-        self.orientation_combo.setToolTip(
-            "Tự động nhận diện khi đồng bộ. Chỉ đổi thủ công nếu bàn cờ nhận sai hướng."
-        )
-        orientation_row.addWidget(orientation_caption)
-        orientation_row.addStretch()
-        orientation_row.addWidget(self.orientation_combo, 1)
-        card_layout.addLayout(orientation_row)
-
         white_open_row = QHBoxLayout()
         white_open_caption = QLabel("KHAI CUỘC TRẮNG")
         white_open_caption.setObjectName("eyebrow")
@@ -447,6 +459,7 @@ class DesktopMainWindow(QMainWindow):
             "Hiển thị thanh đánh giá ưu thế Trắng / Đen bên cạnh bàn cờ."
         )
         card_layout.addWidget(self.eval_bar_checkbox)
+
         dialog_layout.addWidget(card)
 
         close_row = QHBoxLayout()
@@ -526,6 +539,13 @@ class DesktopMainWindow(QMainWindow):
         self.play_tab.eval_bar.setVisible(checked)
         self._sync_overlay()
 
+    def _demo_record_toggled(self, checked: bool) -> None:
+        self._settings.setValue("display/demo_recording_mode", checked)
+        if hasattr(self._worker, "set_demo_recording_mode"):
+            self._worker.set_demo_recording_mode(checked)
+        self._ensure_overlay().set_exclude_from_capture(not checked)
+        self._sync_overlay()
+
     def _opening_changed(self) -> None:
         self._settings.setValue("openings/white", str(self.white_opening_combo.currentData() or ""))
         self._settings.setValue("openings/black", str(self.black_opening_combo.currentData() or ""))
@@ -541,11 +561,36 @@ class DesktopMainWindow(QMainWindow):
         if self._overlay is not None:
             self._overlay.set_arrow_opacity(opacity)
 
+    @staticmethod
+    def _elo_from_slider(value: int) -> int | None:
+        if value >= 3200:
+            return None
+        return max(1320, min(3190, int(value)))
+
+    def _realtime_elo_changed(self, value: int) -> None:
+        clamped_value = max(1320, min(3200, int(value)))
+        self.realtime_elo_label.setText(
+            "Tối đa" if clamped_value >= 3200 else f"{clamped_value}"
+        )
+        self._settings.setValue("analysis/elo", clamped_value)
+        if self.realtime_elo_slider.isSliderDown():
+            self._elo_debounce_timer.start()
+        else:
+            self._elo_debounce_timer.stop()
+            self._apply_realtime_elo()
+
+    def _apply_realtime_elo(self) -> None:
+        elo = self._elo_from_slider(self.realtime_elo_slider.value())
+        if hasattr(self._worker, "set_analysis_elo"):
+            self._worker.set_analysis_elo(elo)
+
     def _connect_signals(self) -> None:
         self.tabs.currentChanged.connect(self._tab_changed)
         self.settings_button.clicked.connect(self._open_settings)
         self.sync_button.clicked.connect(self._sync_game)
-        self.orientation_combo.currentIndexChanged.connect(self._orientation_changed)
+        self.realtime_elo_slider.valueChanged.connect(self._realtime_elo_changed)
+        self.realtime_elo_slider.sliderReleased.connect(self._apply_realtime_elo)
+        self._elo_debounce_timer.timeout.connect(self._apply_realtime_elo)
         self.analysis_time_combo.currentIndexChanged.connect(self._analysis_time_changed)
         self.move_count_combo.currentIndexChanged.connect(self._move_count_changed)
         self.white_opening_combo.currentIndexChanged.connect(self._opening_changed)
@@ -575,7 +620,22 @@ class DesktopMainWindow(QMainWindow):
         self._best_move = None
         self.board.set_best_move(None)
         self._clear_overlay()
-        exclude = self._to_physical_region(self.frameGeometry())
+        if self._settings_dialog is not None and self._settings_dialog.isVisible():
+            self._settings_dialog.hide()
+        self._minimized_for_sync = True
+        was_visible = self.isVisible() and not self.isMinimized()
+        self.showMinimized()
+        if was_visible:
+            QTimer.singleShot(240, self._dispatch_sync_game)
+        else:
+            self._dispatch_sync_game()
+
+    def _dispatch_sync_game(self) -> None:
+        exclude = (
+            None
+            if self.isMinimized() or self._minimized_for_sync
+            else self._to_physical_region(self.frameGeometry())
+        )
         self._worker.sync_game(exclude_region=exclude)
 
     def _region_detected(self, left: int, top: int, width: int, height: int) -> None:
@@ -587,15 +647,16 @@ class DesktopMainWindow(QMainWindow):
         logical_rect = self._to_logical_rect(self._region)
         if self._overlay is not None:
             self._overlay.set_board_geometry(logical_rect)
-        win_phys = self._to_physical_region(self.frameGeometry())
-        overlaps = not (
-            win_phys.left + win_phys.width <= left
-            or left + width <= win_phys.left
-            or win_phys.top + win_phys.height <= top
-            or top + height <= win_phys.top
-        )
-        if overlaps:
-            self._position_next_to(logical_rect)
+        if not self.isMinimized():
+            win_phys = self._to_physical_region(self.frameGeometry())
+            overlaps = not (
+                win_phys.left + win_phys.width <= left
+                or left + width <= win_phys.left
+                or win_phys.top + win_phys.height <= top
+                or top + height <= win_phys.top
+            )
+            if overlaps:
+                self._position_next_to(logical_rect)
         self._sync_overlay()
 
     @staticmethod
@@ -715,28 +776,15 @@ class DesktopMainWindow(QMainWindow):
         self.move(x, y)
 
     def _sync_orientation_ui(self, orientation: str) -> None:
-        orientation_index = self.orientation_combo.findData(orientation)
-        if orientation_index >= 0 and orientation_index != self.orientation_combo.currentIndex():
-            self.orientation_combo.blockSignals(True)
-            self.orientation_combo.setCurrentIndex(orientation_index)
-            self.orientation_combo.blockSignals(False)
-        self.board.set_orientation(orientation)
-        self.eval_bar.set_orientation(orientation)
-        self._settings.setValue("orientation", orientation)
+        normalized = "black" if orientation == "black" else "white"
+        self._current_orientation = normalized
+        self.board.set_orientation(normalized)
+        self.eval_bar.set_orientation(normalized)
+        self._settings.setValue("orientation", normalized)
         self._sync_overlay()
 
-    def _orientation_changed(self) -> None:
-        self.board.set_orientation(self._orientation())
-        self.eval_bar.set_orientation(self._orientation())
-        self.eval_bar.set_orientation(self._orientation())
-        self._best_move = None
-        self.board.set_best_move(None)
-        self._clear_overlay()
-        self._settings.setValue("orientation", self._orientation())
-        self._worker.set_orientation(self._orientation())
-
     def _orientation(self) -> str:
-        return str(self.orientation_combo.currentData())
+        return self._current_orientation
 
     def _is_player_turn(self) -> bool:
         return self._position.get("turn") == self._orientation()
@@ -823,6 +871,9 @@ class DesktopMainWindow(QMainWindow):
     def _recognition_ready(self, result: dict[str, Any]) -> None:
         confidence = float(result.get("confidence", 0)) * 100
         status = result.get("status")
+        if status in {"advanced", "reset", "resynced", "unchanged"}:
+            self._minimized_for_sync = False
+
         if status == "advanced":
             sans = result.get("sans") or []
             move_text = " ".join(str(san) for san in sans)
@@ -862,6 +913,7 @@ class DesktopMainWindow(QMainWindow):
         calibrated_orientation = str(metadata.get("orientation") or self._orientation())
         self._sync_orientation_ui(calibrated_orientation)
         self._calibrated = True
+        self._minimized_for_sync = False
         message = f"Hiệu chỉnh thành công · tự kiểm tra {confidence:.1f}%"
         if metadata.get("orientation_corrected"):
             direction = "Trắng ở dưới" if calibrated_orientation == "white" else "Đen ở dưới"
@@ -877,6 +929,11 @@ class DesktopMainWindow(QMainWindow):
         self.status_label.style().polish(self.status_label)
 
     def _show_error(self, message: str) -> None:
+        if self._minimized_for_sync:
+            self._minimized_for_sync = False
+            if self.isMinimized():
+                self.showNormal()
+                self.raise_()
         self.status_label.setProperty("error", True)
         self.status_label.setText(message)
         self.status_label.style().unpolish(self.status_label)
@@ -892,9 +949,7 @@ class DesktopMainWindow(QMainWindow):
 
     def _restore_settings(self) -> None:
         orientation = str(self._settings.value("orientation", "white"))
-        self.orientation_combo.blockSignals(True)
-        self.orientation_combo.setCurrentIndex(1 if orientation == "black" else 0)
-        self.orientation_combo.blockSignals(False)
+        self._current_orientation = "black" if orientation == "black" else "white"
         self.board.set_orientation(self._orientation())
         self.eval_bar.set_orientation(self._orientation())
         saved_movetime = int(
@@ -915,6 +970,23 @@ class DesktopMainWindow(QMainWindow):
             int(self.analysis_time_combo.currentData() or settings.default_movetime_ms),
             reanalyze=False,
         )
+
+        saved_elo = max(
+            1320,
+            min(3200, int(self._settings.value("analysis/elo", 3200))),
+        )
+        self.realtime_elo_slider.blockSignals(True)
+        self.realtime_elo_slider.setValue(saved_elo)
+        self.realtime_elo_slider.blockSignals(False)
+        self.realtime_elo_label.setText(
+            "Tối đa" if saved_elo >= 3200 else f"{saved_elo}"
+        )
+        if hasattr(self._worker, "set_analysis_elo"):
+            self._worker.set_analysis_elo(
+                self._elo_from_slider(saved_elo),
+                reanalyze=False,
+            )
+
         saved_move_count = max(
             1,
             min(4, int(self._settings.value("display/move_count", 4))),
@@ -934,7 +1006,6 @@ class DesktopMainWindow(QMainWindow):
         self.eval_bar_checkbox.blockSignals(False)
         self.eval_bar.setVisible(bool(eval_bar_enabled))
         self.play_tab.eval_bar.setVisible(bool(eval_bar_enabled))
-
         saved_white_open = str(self._settings.value("openings/white", "") or "")
         w_idx = max(0, self.white_opening_combo.findData(saved_white_open))
         self.white_opening_combo.blockSignals(True)
@@ -1096,6 +1167,22 @@ QPushButton#accentButton[wrong="true"] { background: #b8332a; color: #ffffff; bo
 QPushButton#accentButton[wrong="true"]:hover { background: #cf3d33; border-color: #ff6b61; }
 QScrollBar:vertical { background: #0d100c; width: 7px; }
 QScrollBar::handle:vertical { background: #333b2e; border-radius: 3px; min-height: 30px; }
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #2a3025;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #a9ca42;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    width: 14px;
+    margin: -5px 0;
+    background: #d9ff61;
+    border: 1px solid #d9ff61;
+    border-radius: 7px;
+}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 """
 

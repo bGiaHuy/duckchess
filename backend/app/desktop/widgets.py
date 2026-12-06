@@ -655,7 +655,8 @@ class BoardOverlayWindow(QWidget):
         self._show_eval_bar = True
         self._board_rect_raw: QRect | None = None
         self._eval_left_pad = 0
-        self._exclude_applied = False
+        self._exclude_from_capture = True
+        self._exclude_applied: bool | None = None
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -666,17 +667,28 @@ class BoardOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
+    def _apply_capture_affinity(self) -> None:
+        if sys.platform != "win32":
+            return
+        if self._exclude_applied == self._exclude_from_capture:
+            return
+        try:
+            WDA_NONE = 0x00000000
+            WDA_EXCLUDEFROMCAPTURE = 0x00000011
+            affinity = WDA_EXCLUDEFROMCAPTURE if self._exclude_from_capture else WDA_NONE
+            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), affinity)
+            self._exclude_applied = self._exclude_from_capture
+        except Exception:
+            pass
+
+    def set_exclude_from_capture(self, exclude: bool) -> None:
+        self._exclude_from_capture = bool(exclude)
+        if self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            self._apply_capture_affinity()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if sys.platform == "win32" and not self._exclude_applied:
-            try:
-                WDA_EXCLUDEFROMCAPTURE = 0x00000011
-                ctypes.windll.user32.SetWindowDisplayAffinity(
-                    int(self.winId()), WDA_EXCLUDEFROMCAPTURE
-                )
-                self._exclude_applied = True
-            except Exception:
-                pass
+        self._apply_capture_affinity()
 
     def set_orientation(self, orientation: str) -> None:
         self._orientation = orientation

@@ -32,7 +32,7 @@ Không cần cài Python hay cấu hình phức tạp — chỉ cần 3 bước:
 
 | Tab | Chức năng nổi bật |
 |---|---|
-| **1. Theo dõi trực tiếp** | Chọn vùng bàn cờ trên màn hình → nhận diện 64 ô theo thời gian thực → **Stockfish** vẽ mũi tên gợi ý (`★` Tốt nhất, Tốt, `!!` Thiên tài, Premove đỏ) + thanh **Eval Bar** trên cửa sổ luôn nổi. |
+| **1. Theo dõi trực tiếp** | Tự nhận diện bàn cờ 8×8 và tự thu nhỏ cửa sổ khi bấm Đồng bộ; tự học đa dạng giao diện bàn cờ / quân cờ; điều chỉnh **Realtime Elo** để học; hỗ trợ 40 khai cuộc Trắng/Đen; phân loại chính xác nước hy sinh Thiên tài (`!!`); hiển thị **Eval Bar** và mũi tên trực tiếp trên bàn cờ. |
 | **2. Chơi từ ảnh chụp** | Chụp bàn cờ, tải ảnh hoặc dán `Ctrl+V` để tiếp tục ván đấu ngay lập tức. Hỗ trợ **Đấu với máy** (Elo 1350 / 1700 / 2200 / Max, máy tự đi + premove) và **Máy tự đánh 2 bên** (`▶` / `⏸`). |
 | **3. Học & Chiến thuật** | • **Đòn chiến thuật**: 8 chủ đề (Đòn đôi, Ghim quân, Xiên quân, Chiếu mở, Đánh lạc hướng, Chiếu hết, Hy sinh, Tàn cuộc).<br>• **100 Puzzle** (Dễ / Trung bình / Nâng cao) đã kiểm chứng bằng Stockfish, khóa tiến độ theo thứ tự, gợi ý từng bước đến đáp án và giải thích tiếng Việt. |
 
@@ -49,6 +49,8 @@ flowchart LR
     E --> F[Cửa sổ duckchess luôn nổi]
 ```
 
+- **Tự nhận diện & học giao diện:** Tự nhận diện bàn cờ 8×8, tự thu nhỏ cửa sổ khi bấm Đồng bộ và tự học nhiều chủ đề bàn cờ / bộ quân.
+- **Phân tích phục vụ học tập:** Realtime Elo, 40 sách khai cuộc Trắng/Đen, phân loại chính xác nước hy sinh Thiên tài (`!!`), cùng Eval Bar và mũi tên hiển thị trực tiếp trên bàn cờ.
 - **Tự phục hồi thông minh:** Chống rung khung hình, bỏ qua hiệu ứng ô sáng/báo chiếu, tự đồng bộ lại khi bỏ lỡ nước đi nhanh hoặc phát hiện bàn khai cuộc mới.
 - **Khớp FEN an toàn:** Mọi kết quả từ Stockfish đều gắn kèm FEN; mũi tên cũ không bao giờ hiển thị nhầm lên thế cờ mới.
 

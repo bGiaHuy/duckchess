@@ -1239,3 +1239,73 @@ def test_sync_game_midgame_detects_board_fixes_reversed_orientation_and_resyncs(
     finally:
         worker.close()
         app.processEvents()
+
+
+def test_sync_game_auto_learns_new_theme_even_after_opening_moves_played(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import numpy as np
+    from tests.test_recognizer import _render_illustrated_custom_theme
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    after_opening = cv2.imread(str(FIXTURE_DIR / "new_theme_after_e4_d5.png"))
+    assert after_opening is not None
+
+    # Pre-calibrate on a completely different custom theme to prove sync_game
+    # overwrites stale prototypes even when 2 opening plies were already played.
+    calibration_path = tmp_path / "calibration.npz"
+    pre = TemplateRecognizer(calibration_path)
+    pre.calibrate(
+        _render_illustrated_custom_theme(chess.Board(), orientation="white"),
+        chess.STARTING_FEN,
+        "white",
+    )
+
+    canvas = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    bh, bw = after_opening.shape[:2]
+    canvas[120 : 120 + bh, 150 : 150 + bw] = after_opening
+    monitor = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+    monkeypatch.setattr(worker_module, "StockfishService", FakeEngine)
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab_monitors",
+        staticmethod(lambda _capturer: [(monitor, canvas.copy())]),
+    )
+    monkeypatch.setattr(
+        DesktopAnalyzerWorker,
+        "_grab",
+        staticmethod(
+            lambda _capturer, reg: canvas[
+                reg.top : reg.top + reg.height, reg.left : reg.left + reg.width
+            ].copy()
+        ),
+    )
+    config = settings.model_copy(
+        update={
+            "calibration_path": calibration_path,
+            "stable_frames": 2,
+            "stable_threshold": 1.8,
+        }
+    )
+    worker = DesktopAnalyzerWorker(config)
+    calibrations: list[dict] = []
+    states: list[dict] = []
+    worker.signals.calibration_ready.connect(calibrations.append)
+    worker.signals.state_changed.connect(states.append)
+
+    expected = "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR"
+    try:
+        worker.sync_game()
+        wait_until(
+            lambda: bool(calibrations)
+            and any(item.get("board_fen") == expected for item in states)
+        )
+        assert states[-1]["board_fen"] == expected
+        assert states[-1]["turn"] == "white"
+        assert states[-1]["last_move"] == "d7d5"
+        assert TemplateRecognizer(calibration_path).theme_count == 2
+    finally:
+        worker.close()
+        app.processEvents()

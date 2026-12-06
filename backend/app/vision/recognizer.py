@@ -21,6 +21,7 @@ BOARD_SIZE = 576
 SHIFT_PAD = 3
 INNER_SIGNATURE_SIZE = SIGNATURE_SIZE - 2 * SHIFT_PAD
 INNER_SIGNATURE_DIM = 2 * INNER_SIGNATURE_SIZE * INNER_SIGNATURE_SIZE
+MAX_THEME_BANK_SIZE = 12
 
 
 class CalibrationError(ValueError):
@@ -85,6 +86,25 @@ class BoardRegion:
         return image[self.top : self.top + self.size, self.left : self.left + self.size]
 
 
+@dataclass(frozen=True, slots=True)
+class OpeningDetection:
+    """Theme-free opening position inferred directly from board geometry & colours."""
+
+    fen: str
+    board_fen: str
+    orientation: Literal["white", "black"]
+    moves_uci: tuple[str, ...]
+    confidence: float
+
+
+@dataclass(slots=True)
+class _ThemeProfile:
+    """Stored prototype set for one learned board/piece theme."""
+
+    prototypes: dict[str, np.ndarray]
+    metadata: dict[str, object] = field(default_factory=dict)
+
+
 @dataclass(slots=True)
 class _FrameCache:
     """Per-frame intermediate cache shared across multiple vision passes."""
@@ -94,12 +114,14 @@ class _FrameCache:
     canonical: np.ndarray
     squares: list[np.ndarray]
     signatures: np.ndarray | None = None
+    occ_scores: np.ndarray | None = None
+    fill_labs: np.ndarray | None = None
     proto_version: tuple[object, ...] | None = None
     proto_labels: list[str] | None = None
     proto_min_dists: np.ndarray | None = None
     proto_class_masks: list[np.ndarray] | None = None
     occupancy: OccupancyRecognition | None = None
-    highlighted_squares: tuple[chess.Square, chess.Square] | None = None
+    highlighted_visual: tuple[int, int] | None = None
     highlighted_computed: bool = False
 
 
@@ -112,6 +134,7 @@ class TemplateRecognizer:
         self._visual_samples: np.ndarray | None = None
         self._orientation: Literal["white", "black"] = "white"
         self._metadata: dict[str, object] = {}
+        self._theme_bank: list[_ThemeProfile] = []
         self._proto_cache: tuple[
             tuple[object, ...],
             list[str],
@@ -317,12 +340,119 @@ class TemplateRecognizer:
                 "Hãy nhập FEN của đúng vị trí đang hiển thị rồi hiệu chỉnh lại."
             )
 
+        if not missing and EMPTY_LABEL in prototypes:
+            self._upsert_theme_bank(prototypes, metadata)
+
         self.save()
         return {
             **self.metadata,
             "confidence": check.confidence,
             "board_fen": check.board_fen,
         }
+
+    @property
+    def theme_count(self) -> int:
+        return len(self._theme_bank)
+
+    def _upsert_theme_bank(
+        self,
+        prototypes: dict[str, np.ndarray],
+        metadata: dict[str, object],
+    ) -> None:
+        """Store or refresh a complete 12-piece theme profile in the bank."""
+
+        probe_labels = ("P", "p", "K", "k", EMPTY_LABEL)
+        if not all(lbl in prototypes for lbl in (*PIECE_LABELS, EMPTY_LABEL)):
+            return
+
+        def mean_vec(proto_map: dict[str, np.ndarray]) -> np.ndarray:
+            return np.concatenate(
+                [proto_map[lbl].mean(axis=0).ravel() for lbl in probe_labels]
+            )
+
+        new_vec = mean_vec(prototypes)
+        copied = {lbl: arr.copy() for lbl, arr in prototypes.items()}
+        clean_meta = {
+            k: v
+            for k, v in metadata.items()
+            if k in {"image_width", "image_height", "classes"}
+        }
+        kept: list[_ThemeProfile] = []
+        for existing in self._theme_bank:
+            if all(lbl in existing.prototypes for lbl in probe_labels):
+                mse = float(np.mean((mean_vec(existing.prototypes) - new_vec) ** 2))
+                if mse < 0.006:
+                    continue
+            kept.append(existing)
+        kept.append(_ThemeProfile(prototypes=copied, metadata=clean_meta))
+        self._theme_bank = kept[-MAX_THEME_BANK_SIZE:]
+
+    def select_best_theme(self, image: np.ndarray) -> bool:
+        """Switch to a previously learned theme profile if it matches ``image`` better."""
+
+        if not self._theme_bank:
+            return False
+
+        saved_prototypes = self._prototypes
+        saved_metadata = self._metadata
+
+        def evaluate_current() -> tuple[bool, float, float]:
+            if not self._prototypes or EMPTY_LABEL not in self._prototypes:
+                return False, 0.0, 0.0
+            try:
+                rec = self.recognize(image)
+                occ = self.recognize_occupancy(image)
+                board = chess.Board(f"{rec.board_fen} w - - 0 1")
+            except (RecognitionError, ValueError):
+                return False, 0.0, 0.0
+            back_ranks = int(chess.BB_RANK_1 | chess.BB_RANK_8)
+            valid = (
+                len(board.pieces(chess.KING, chess.WHITE)) == 1
+                and len(board.pieces(chess.KING, chess.BLACK)) == 1
+                and len(board.pieces(chess.PAWN, chess.WHITE)) <= 8
+                and len(board.pieces(chess.PAWN, chess.BLACK)) <= 8
+                and not (int(board.pawns) & back_ranks)
+                and len(board.piece_map()) <= 32
+                and occ.confidence >= 0.72
+                and int(board.occupied) == int(occ.occupied)
+            )
+            score = 0.7 * rec.confidence + 0.3 * occ.confidence
+            return valid, score, rec.confidence
+
+        with self.frame_cache(image):
+            cur_valid, cur_score, cur_conf = evaluate_current()
+            if cur_valid and cur_conf >= 0.86:
+                return False
+
+            best_profile: _ThemeProfile | None = None
+            best_score = cur_score if cur_valid else 0.0
+            best_conf = cur_conf if cur_valid else 0.0
+
+            for profile in reversed(self._theme_bank):
+                self._prototypes = profile.prototypes
+                cand_valid, cand_score, cand_conf = evaluate_current()
+                if not cand_valid or cand_conf < 0.80:
+                    continue
+                if cand_score > best_score + (0.04 if cur_valid else 0.0):
+                    best_profile = profile
+                    best_score = cand_score
+                    best_conf = cand_conf
+
+        if best_profile is None or best_conf < 0.80:
+            self._prototypes = saved_prototypes
+            self._metadata = saved_metadata
+            return False
+
+        self._prototypes = {
+            lbl: arr.copy() for lbl, arr in best_profile.prototypes.items()
+        }
+        self._metadata = {
+            **saved_metadata,
+            **best_profile.metadata,
+            "orientation": self._orientation,
+        }
+        self.save()
+        return True
 
     def set_orientation(
         self,
@@ -580,6 +710,15 @@ class TemplateRecognizer:
             white_distances = min_d[:, white_mask].min(axis=1)
             black_distances = min_d[:, black_mask].min(axis=1)
 
+            occ_scores, fill_labs = self._get_board_color_features(entry)
+            occ_visual = [
+                v_idx
+                for v_idx in range(64)
+                if occupancy.occupied
+                & chess.BB_SQUARES[self._visual_index_to_square(v_idx, self._orientation)]
+            ]
+            board_raw_colors = self._classify_two_army_colors(fill_labs, occ_visual)
+
             white = 0
             black = 0
             labels: list[str] = []
@@ -591,7 +730,10 @@ class TemplateRecognizer:
                     confidences.append(occupancy.square_confidences[visual_index])
                     continue
 
-                raw_label, raw_confidence = self._foreground_piece_color(square_image)
+                if visual_index in board_raw_colors:
+                    raw_label, raw_confidence = board_raw_colors[visual_index]
+                else:
+                    raw_label, raw_confidence = self._foreground_piece_color(square_image)
                 w_dist = float(white_distances[visual_index])
                 b_dist = float(black_distances[visual_index])
                 if w_dist <= b_dist:
@@ -609,8 +751,8 @@ class TemplateRecognizer:
                 # Strong foreground polarity is independent of the labels stored
                 # in the calibration file. This remains correct even if an older
                 # calibration was accidentally made with the board direction
-                # reversed. Only ambiguous anti-aliased pieces fall back to the
-                # pooled white/black templates.
+                # reversed. Only ambiguous or single-army endgames fall back to
+                # the pooled white/black templates.
                 if raw_confidence >= 0.50:
                     best_label = raw_label
                     confidence = raw_confidence
@@ -633,6 +775,364 @@ class TemplateRecognizer:
             )
 
     @classmethod
+    def _extract_board_color_features(
+        cls,
+        canonical: np.ndarray,
+        signatures: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract theme-free occupancy scores and interior piece CIE-LAB colours.
+
+        For each square, horizontal scanlines between the leftmost and rightmost
+        piece silhouette edges isolate the interior body of the piece while
+        excluding outer tile background and dark cartoon outlines. Averaging the
+        45th–78th lightness band in CIE LAB accurately separates white and black
+        armies across standard, 3D, wooden, Lichess and illustrated sets (such
+        as cream/gold vs emerald-green themed pieces on bright tiles).
+        """
+
+        lab_board = cv2.cvtColor(canonical, cv2.COLOR_BGR2LAB).astype(np.float32)
+        edge_energies = signatures[:, 1].mean(axis=(1, 2))
+        step = BOARD_SIZE // 8
+        margin = max(6, step // 6)
+        occ_scores = np.zeros(64, dtype=np.float32)
+        fill_labs = np.zeros((64, 3), dtype=np.float32)
+        xs = np.arange(SIGNATURE_SIZE)[None, :]
+
+        for idx in range(64):
+            row, col = divmod(idx, 8)
+            sq = lab_board[row * step : (row + 1) * step, col * step : (col + 1) * step]
+            bg = cls._square_background_color(sq)
+            diff = np.linalg.norm(sq - bg[None, None, :], axis=2)
+            occ_scores[idx] = (
+                float(np.percentile(diff[margin:-margin, margin:-margin], 80)) * 0.02
+                + float(edge_energies[idx]) * 2.5
+            )
+
+            sq36 = cv2.resize(
+                sq[2:-2, 2:-2],
+                (SIGNATURE_SIZE, SIGNATURE_SIZE),
+                interpolation=cv2.INTER_AREA,
+            )
+            bg_diff36 = np.linalg.norm(sq36 - bg[None, None, :], axis=2)
+            edge = signatures[idx, 1].copy()
+            edge[:4, :] = 0.0
+            edge[-4:, :] = 0.0
+            edge[:, :4] = 0.0
+            edge[:, -4:] = 0.0
+            thr = max(0.14, float(np.percentile(edge[4:-4, 4:-4], 82)) * 0.55)
+            em = edge >= thr
+            has_row = em.sum(axis=1) >= 2
+            x_first = np.argmax(em, axis=1)
+            x_last = (SIGNATURE_SIZE - 1) - np.argmax(em[:, ::-1], axis=1)
+            span_ok = has_row & ((x_last - x_first) >= 5)
+            inside = (
+                span_ok[:, None]
+                & (xs > (x_first[:, None] + 1))
+                & (xs < (x_last[:, None] - 1))
+            )
+            if np.count_nonzero(inside) >= 12:
+                cand = sq36[inside]
+                cand_diff = bg_diff36[inside]
+                if np.median(cand_diff) > 25.0 and np.count_nonzero(cand_diff > 10.0) >= 10:
+                    cand = cand[cand_diff > 10.0]
+                pts = cand
+            else:
+                pts = sq36[10:26, 10:26].reshape(-1, 3)
+
+            order = np.argsort(pts[:, 0])
+            lo = int(len(order) * 0.45)
+            hi = max(lo + 1, int(len(order) * 0.78))
+            fill_labs[idx] = pts[order[lo:hi]].mean(axis=0)
+
+        return occ_scores, fill_labs
+
+    def _get_board_color_features(
+        self,
+        entry: _FrameCache,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if entry.occ_scores is not None and entry.fill_labs is not None:
+            return entry.occ_scores, entry.fill_labs
+        if entry.signatures is None:
+            entry.signatures = self._extract_signatures(entry.canonical)
+        occ_scores, fill_labs = self._extract_board_color_features(
+            entry.canonical,
+            entry.signatures,
+        )
+        entry.occ_scores = occ_scores
+        entry.fill_labs = fill_labs
+        return occ_scores, fill_labs
+
+    @staticmethod
+    def _classify_two_army_colors(
+        fill_labs: np.ndarray,
+        occupied_indices: list[int],
+    ) -> dict[int, tuple[str, float]]:
+        """Cluster occupied squares into dark ('b') and light ('w') armies in LAB."""
+
+        if len(occupied_indices) < 2:
+            return {}
+        pts = fill_labs[occupied_indices]
+        c_dark = pts[int(np.argmin(pts[:, 0]))].copy()
+        c_light = pts[int(np.argmax(pts[:, 0]))].copy()
+        for _ in range(8):
+            d_dark = np.linalg.norm(pts - c_dark, axis=1)
+            d_light = np.linalg.norm(pts - c_light, axis=1)
+            mask_dark = d_dark <= d_light
+            if np.any(mask_dark):
+                c_dark = pts[mask_dark].mean(axis=0)
+            if np.any(~mask_dark):
+                c_light = pts[~mask_dark].mean(axis=0)
+        if c_dark[0] > c_light[0]:
+            c_dark, c_light = c_light, c_dark
+
+        l_sep = float(c_light[0] - c_dark[0])
+        if l_sep < 38.0:
+            return {}
+
+        sep_factor = float(np.clip((l_sep - 32.0) / 40.0, 0.0, 1.0))
+        result: dict[int, tuple[str, float]] = {}
+        for v_idx in occupied_indices:
+            vec = fill_labs[v_idx]
+            d_w = float(np.linalg.norm(vec - c_light))
+            d_b = float(np.linalg.norm(vec - c_dark))
+            label = "w" if d_w <= d_b else "b"
+            margin = abs(d_b - d_w) / (max(d_w, d_b) + 1e-6)
+            conf = float(np.clip((0.35 + 0.65 * margin) * sep_factor, 0.0, 1.0))
+            result[v_idx] = (label, conf)
+        return result
+
+    def extract_uncalibrated_colors(
+        self,
+        image: np.ndarray,
+        orientation: Literal["white", "black"] | None = None,
+    ) -> PieceColorRecognition | None:
+        """Read occupied, white and black bitboards with zero template calibration."""
+
+        target_ori = orientation or self._orientation
+        entry = self._get_frame_entry(image)
+        occ_scores, fill_labs = self._get_board_color_features(entry)
+        order = np.argsort(occ_scores)[::-1]
+
+        best_k = 0
+        best_ratio = 0.0
+        for k in range(2, 33):
+            occ_min = float(occ_scores[order[k - 1]])
+            emp_max = float(occ_scores[order[k]])
+            if occ_min < 0.10 or emp_max > occ_min * 0.56:
+                continue
+            ratio = (occ_min + 0.01) / (emp_max + 0.01)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_k = k
+
+        if best_k < 2 or best_ratio < 1.85:
+            return None
+
+        occ_vis = [int(idx) for idx in order[:best_k]]
+        occ_set = set(occ_vis)
+        army_map = self._classify_two_army_colors(fill_labs, occ_vis)
+        if len(army_map) != len(occ_vis):
+            return None
+
+        white_bb = 0
+        black_bb = 0
+        labels: list[str] = []
+        confs: list[float] = []
+        emp_ref = max(float(occ_scores[order[best_k]]), 1e-4)
+        occ_ref = float(occ_scores[order[best_k - 1]])
+        occ_conf = float(np.clip((occ_ref - emp_ref) / (occ_ref + 1e-6), 0.0, 1.0))
+
+        for v_idx in range(64):
+            sq = self._visual_index_to_square(v_idx, target_ori)
+            if v_idx not in occ_set:
+                labels.append(EMPTY_LABEL)
+                confs.append(occ_conf)
+                continue
+            lbl, c = army_map[v_idx]
+            labels.append(lbl)
+            confs.append(min(occ_conf, c))
+            if lbl == "w":
+                white_bb |= chess.BB_SQUARES[sq]
+            else:
+                black_bb |= chess.BB_SQUARES[sq]
+
+        return PieceColorRecognition(
+            white=white_bb,
+            black=black_bb,
+            confidence=float(np.mean(confs)),
+            orientation=target_ori,
+            labels=tuple(labels),
+            square_confidences=tuple(confs),
+        )
+
+    @classmethod
+    def infer_opening_position(
+        cls,
+        image: np.ndarray,
+        *,
+        max_plies: int = 4,
+    ) -> OpeningDetection | None:
+        """Infer an exact 0..4 ply opening FEN and orientation on any unknown theme.
+
+        Allows ``duckchess`` to auto-calibrate any new board & piece set from the
+        start of a game — even if 1 to 4 half-moves were already played before
+        the user clicked Sync.
+        """
+
+        canonical = cls._prepare_board(image)
+        signatures = cls._extract_signatures(canonical)
+        occ_scores, fill_labs = cls._extract_board_color_features(canonical, signatures)
+        energies = signatures[:, 1].mean(axis=(1, 2)).astype(np.float32, copy=False)
+
+        # 1. Exact 0-ply starting position check.
+        if cls._is_standard_start_energies(energies):
+            outer_vis = [*range(16), *range(48, 64)]
+            army_map = cls._classify_two_army_colors(fill_labs, outer_vis)
+            if len(army_map) == 32:
+                top_w = sum(1 for i in range(16) if army_map[i][0] == "w")
+                top_b = 16 - top_w
+                bot_w = sum(1 for i in range(48, 64) if army_map[i][0] == "w")
+                bot_b = 16 - bot_w
+                mean_conf = float(np.mean([c for _l, c in army_map.values()]))
+                if bot_w >= 14 and top_b >= 14:
+                    return OpeningDetection(
+                        fen=chess.STARTING_FEN,
+                        board_fen=chess.STARTING_BOARD_FEN,
+                        orientation="white",
+                        moves_uci=(),
+                        confidence=mean_conf,
+                    )
+                if bot_b >= 14 and top_w >= 14:
+                    return OpeningDetection(
+                        fen=chess.STARTING_FEN,
+                        board_fen=chess.STARTING_BOARD_FEN,
+                        orientation="black",
+                        moves_uci=(),
+                        confidence=mean_conf,
+                    )
+
+        if max_plies < 1:
+            return None
+
+        # 2. Early opening (1..max_plies) check with 28..32 pieces on the board.
+        order = np.argsort(occ_scores)[::-1]
+        best_k = 0
+        best_ratio = 0.0
+        for k in range(28, 33):
+            occ_min = float(occ_scores[order[k - 1]])
+            emp_max = float(occ_scores[order[k]])
+            if occ_min < 0.12 or emp_max > occ_min * 0.52:
+                continue
+            ratio = (occ_min + 0.01) / (emp_max + 0.01)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_k = k
+
+        if best_k < 28 or best_ratio < 2.0:
+            return None
+
+        occ_vis = [int(idx) for idx in order[:best_k]]
+        army_map = cls._classify_two_army_colors(fill_labs, occ_vis)
+        if len(army_map) != best_k:
+            return None
+        if min(conf for _lbl, conf in army_map.values()) < 0.52:
+            return None
+
+        w_vis = [idx for idx, (lbl, _c) in army_map.items() if lbl == "w"]
+        b_vis = [idx for idx, (lbl, _c) in army_map.items() if lbl == "b"]
+        if not (14 <= len(w_vis) <= 16 and 14 <= len(b_vis) <= 16):
+            return None
+
+        top_w = sum(1 for i in w_vis if i < 16)
+        top_b = sum(1 for i in b_vis if i < 16)
+        bot_w = sum(1 for i in w_vis if i >= 48)
+        bot_b = sum(1 for i in b_vis if i >= 48)
+        orientation: Literal["white", "black"]
+        if bot_w >= 12 and top_b >= 12 and top_w == 0 and bot_b == 0:
+            orientation = "white"
+        elif bot_b >= 12 and top_w >= 12 and top_b == 0 and bot_w == 0:
+            orientation = "black"
+        else:
+            return None
+
+        obs_white = 0
+        for i in w_vis:
+            obs_white |= chess.BB_SQUARES[cls._visual_index_to_square(i, orientation)]
+        obs_black = 0
+        for i in b_vis:
+            obs_black |= chess.BB_SQUARES[cls._visual_index_to_square(i, orientation)]
+
+        squares_img = cls._split_squares(canonical)
+        hl_vis = cls._infer_highlighted_visual_pair(squares_img)
+        highlighted = (
+            frozenset(cls._visual_index_to_square(i, orientation) for i in hl_vis)
+            if hl_vis is not None
+            else frozenset()
+        )
+
+        # Pruned legal BFS from STARTING_FEN.
+        frontier: list[tuple[chess.Board, tuple[chess.Move, ...]]] = [
+            (chess.Board(), ())
+        ]
+        for depth in range(1, max_plies + 1):
+            rem = max_plies - depth
+            next_frontier: list[tuple[chess.Board, tuple[chess.Move, ...]]] = []
+            matches: list[tuple[chess.Board, tuple[chess.Move, ...]]] = []
+            for parent, moves in frontier:
+                for move in parent.legal_moves:
+                    cand = parent.copy(stack=False)
+                    cand.push(move)
+                    diff_bits = (
+                        (int(cand.occupied_co[chess.WHITE]) ^ obs_white).bit_count()
+                        + (int(cand.occupied_co[chess.BLACK]) ^ obs_black).bit_count()
+                    )
+                    if diff_bits == 0:
+                        matches.append((cand, (*moves, move)))
+                    elif rem > 0 and diff_bits <= 3 * rem:
+                        next_frontier.append((cand, (*moves, move)))
+
+            if matches:
+                if highlighted:
+                    hl_matches = [
+                        item
+                        for item in matches
+                        if frozenset((item[1][-1].from_square, item[1][-1].to_square))
+                        == highlighted
+                    ]
+                    if hl_matches:
+                        matches = hl_matches
+                    elif depth < max_plies:
+                        # A longer sequence may end on the highlighted squares.
+                        frontier = next_frontier
+                        continue
+
+                unique: dict[
+                    tuple[str, bool], tuple[chess.Board, tuple[chess.Move, ...]]
+                ] = {}
+                for cand, seq in matches:
+                    unique.setdefault((cand.board_fen(), cand.turn), (cand, seq))
+
+                if len(unique) == 1:
+                    matched_board, matched_moves = next(iter(unique.values()))
+                    bfen = matched_board.board_fen()
+                    if all(sym in bfen for sym in PIECE_LABELS):
+                        mean_conf = float(np.mean([c for _l, c in army_map.values()]))
+                        return OpeningDetection(
+                            fen=matched_board.fen(),
+                            board_fen=bfen,
+                            orientation=orientation,
+                            moves_uci=tuple(m.uci() for m in matched_moves),
+                            confidence=mean_conf,
+                        )
+                return None
+
+            frontier = next_frontier
+            if not frontier:
+                break
+
+        return None
+
+    @classmethod
     def infer_orientation_from_position(
         cls,
         image: np.ndarray,
@@ -640,11 +1140,9 @@ class TemplateRecognizer:
     ) -> Literal["white", "black"] | None:
         """Infer board direction from known piece colours during calibration.
 
-        Digital boards draw white pieces brighter than their square and black
-        pieces darker. Comparing that visual polarity with the supplied FEN
-        catches the destructive case where a white-view board was calibrated
-        as black-view (or the reverse), which otherwise swaps all colours and
-        the king/queen templates after the direction is changed later.
+        Uses board-wide two-army CIE LAB interior colour clustering first (which
+        handles illustrated, wooden, 3D and low-contrast light-square themes),
+        falling back to single-square luminance polarity when needed.
         """
 
         pieces = board.piece_map()
@@ -652,15 +1150,24 @@ class TemplateRecognizer:
             return None
         canonical = cls._prepare_board(image)
         squares = cls._split_squares(canonical)
+        signatures = cls._extract_signatures(canonical)
+        _occ_scores, fill_labs = cls._extract_board_color_features(canonical, signatures)
         scores: dict[str, tuple[int, int]] = {}
         for orientation in ("white", "black"):
+            occ_vis = [
+                cls._square_to_visual_index(sq, orientation) for sq in pieces
+            ]
+            army_map = cls._classify_two_army_colors(fill_labs, occ_vis)
             matches = 0
             confident = 0
             for square, piece in pieces.items():
                 visual_index = cls._square_to_visual_index(square, orientation)
-                label, confidence = cls._foreground_piece_color(
-                    squares[visual_index]
-                )
+                if visual_index in army_map:
+                    label, confidence = army_map[visual_index]
+                else:
+                    label, confidence = cls._foreground_piece_color(
+                        squares[visual_index]
+                    )
                 if confidence < 0.50:
                     continue
                 confident += 1
@@ -710,18 +1217,15 @@ class TemplateRecognizer:
         confidence = float(np.clip(abs(light_peak - threshold) / 8.0, 0, 1))
         return label, confidence
 
-    def infer_highlighted_squares(
-        self,
-        image: np.ndarray,
-    ) -> tuple[chess.Square, chess.Square] | None:
-        """Return the two persistent last-move highlight squares, if clear."""
-
-        entry = self._get_frame_entry(image)
-        if entry is self._active_frame_cache and entry.highlighted_computed:
-            return entry.highlighted_squares
+    @classmethod
+    def _infer_highlighted_visual_pair(
+        cls,
+        squares: list[np.ndarray],
+    ) -> tuple[int, int] | None:
+        """Return the two highlighted visual cell indices (0..63), if clear."""
 
         colors = np.array(
-            [self._square_background_color(square) for square in entry.squares],
+            [cls._square_background_color(square) for square in squares],
             dtype=np.float32,
         )
         deltas = np.zeros((64, 3), dtype=np.float32)
@@ -740,13 +1244,9 @@ class TemplateRecognizer:
 
         ranked = np.argsort(distances)[::-1]
         first, second, third, fourth = (int(ranked[index]) for index in range(4))
-        result: tuple[chess.Square, chess.Square] | None = None
         if distances[second] >= 25.0 and distances[second] >= max(1.0, distances[third]) * 2.5:
-            result = tuple(
-                self._visual_index_to_square(index, self._orientation)
-                for index in (first, second)
-            )  # type: ignore[assignment]
-        elif distances[third] >= 25.0 and distances[third] >= max(1.0, distances[fourth]) * 2.5:
+            return (first, second)
+        if distances[third] >= 25.0 and distances[third] >= max(1.0, distances[fourth]) * 2.5:
             # A check highlight adds a 3rd tinted square (typically red/orange)
             # alongside the two same-tinted last-move squares. Recover the
             # matching pair if two share color direction & magnitude and the
@@ -773,15 +1273,30 @@ class TemplateRecognizer:
                 if cos_ab >= 0.85 and mag_ratio >= 0.55 and max(cos_ac, cos_bc) < 0.65:
                     matching_pairs.append((a_idx, b_idx))
             if len(matching_pairs) == 1:
-                result = tuple(
-                    self._visual_index_to_square(index, self._orientation)
-                    for index in matching_pairs[0]
-                )  # type: ignore[assignment]
+                return matching_pairs[0]
+        return None
 
-        if entry is self._active_frame_cache:
-            entry.highlighted_squares = result
-            entry.highlighted_computed = True
-        return result
+    def infer_highlighted_squares(
+        self,
+        image: np.ndarray,
+    ) -> tuple[chess.Square, chess.Square] | None:
+        """Return the two persistent last-move highlight squares, if clear."""
+
+        entry = self._get_frame_entry(image)
+        if entry is self._active_frame_cache and entry.highlighted_computed:
+            vis_pair = entry.highlighted_visual
+        else:
+            vis_pair = self._infer_highlighted_visual_pair(entry.squares)
+            if entry is self._active_frame_cache:
+                entry.highlighted_visual = vis_pair
+                entry.highlighted_computed = True
+
+        if vis_pair is None:
+            return None
+        return (
+            self._visual_index_to_square(vis_pair[0], self._orientation),
+            self._visual_index_to_square(vis_pair[1], self._orientation),
+        )
 
     @staticmethod
     def _square_background_color(square: np.ndarray) -> np.ndarray:
@@ -1362,7 +1877,19 @@ class TemplateRecognizer:
         if not self._prototypes:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        arrays = {f"prototype_{label.replace('.', 'empty')}": value for label, value in self._prototypes.items()}
+        arrays: dict[str, np.ndarray] = {
+            f"prototype_{label.replace('.', 'empty')}": value
+            for label, value in self._prototypes.items()
+        }
+        bank_meta: list[dict[str, object]] = []
+        for idx, profile in enumerate(self._theme_bank[-MAX_THEME_BANK_SIZE:]):
+            bank_meta.append(profile.metadata)
+            for label, value in profile.prototypes.items():
+                safe = label.replace(".", "empty")
+                arrays[f"bank_{idx}_{safe}"] = value
+        if bank_meta:
+            arrays["theme_bank_meta"] = np.array(json.dumps(bank_meta))
+
         temporary_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1411,6 +1938,37 @@ class TemplateRecognizer:
                         samples = samples[None, ...]
                     prototypes[label] = samples
                 self._prototypes = prototypes
+
+                loaded_bank: list[_ThemeProfile] = []
+                if "theme_bank_meta" in data.files:
+                    raw_bank = json.loads(str(data["theme_bank_meta"].item()))
+                    if isinstance(raw_bank, list):
+                        for idx, meta_entry in enumerate(raw_bank):
+                            prefix = f"bank_{idx}_"
+                            prof_protos: dict[str, np.ndarray] = {}
+                            for key in data.files:
+                                if not key.startswith(prefix):
+                                    continue
+                                lbl = key.removeprefix(prefix)
+                                lbl = EMPTY_LABEL if lbl == "empty" else lbl
+                                arr = data[key].astype(np.float32)
+                                if arr.ndim == 3:
+                                    arr = arr[None, ...]
+                                prof_protos[lbl] = arr
+                            if prof_protos:
+                                loaded_bank.append(
+                                    _ThemeProfile(
+                                        prototypes=prof_protos,
+                                        metadata=(
+                                            dict(meta_entry)
+                                            if isinstance(meta_entry, dict)
+                                            else {}
+                                        ),
+                                    )
+                                )
+                self._theme_bank = loaded_bank
+                if prototypes and not self._theme_bank:
+                    self._upsert_theme_bank(prototypes, self._metadata)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise CalibrationError(f"Không đọc được file hiệu chỉnh {self._path}: {exc}") from exc
 

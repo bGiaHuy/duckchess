@@ -1,6 +1,6 @@
 ; Inno Setup Script for duckchess
 #define MyAppName "duckchess"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1"
 #define MyAppPublisher "duckconvitt"
 #define MyAppURL "https://github.com/duckconvitt/duckchess"
 #define MyAppExeName "duckchess.exe"

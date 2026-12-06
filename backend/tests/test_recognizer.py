@@ -575,3 +575,147 @@ def test_infer_highlighted_squares_tolerates_distinct_check_glow(
     a1[:, :, 2] = np.clip(a1[:, :, 2] * 0.45, 0, 255).astype(np.uint8)
     assert recognizer.infer_highlighted_squares(board) is None
 
+
+def _render_illustrated_custom_theme(
+    board: chess.Board,
+    *,
+    size: int = 576,
+    orientation: str = "white",
+) -> np.ndarray:
+    """Render a bright-tile, dark-outlined custom theme (cream/gold vs dark emerald)."""
+
+    image = np.zeros((size, size, 3), dtype=np.uint8)
+    step = size // 8
+    shapes = {
+        chess.PAWN: ((0.50, 0.34, 0.14), (0.34, 0.48, 0.66, 0.82)),
+        chess.KNIGHT: ((0.44, 0.36, 0.19), (0.30, 0.46, 0.70, 0.84)),
+        chess.BISHOP: ((0.50, 0.30, 0.16), (0.32, 0.44, 0.68, 0.84)),
+        chess.ROOK: ((0.50, 0.32, 0.20), (0.28, 0.30, 0.72, 0.84)),
+        chess.QUEEN: ((0.50, 0.28, 0.22), (0.26, 0.40, 0.74, 0.85)),
+        chess.KING: ((0.50, 0.26, 0.24), (0.24, 0.36, 0.76, 0.86)),
+    }
+    for row in range(8):
+        for col in range(8):
+            is_light = (row + col) % 2 == 0
+            # Light squares are brighter than cream white pieces (reproduces Marvel theme).
+            tile_bgr = (218, 232, 226) if is_light else (146, 156, 148)
+            tile = image[row * step : (row + 1) * step, col * step : (col + 1) * step]
+            tile[:] = tile_bgr
+            if is_light:
+                cv2.rectangle(tile, (3, 3), (step - 4, step - 4), (198, 212, 205), 2)
+
+            sq = (
+                chess.square(col, 7 - row)
+                if orientation == "white"
+                else chess.square(7 - col, row)
+            )
+            piece = board.piece_at(sq)
+            if piece is None:
+                continue
+            # Cream/gold white pieces vs dark emerald black pieces, both with dark outlines.
+            fill = (192, 214, 220) if piece.color == chess.WHITE else (62, 92, 56)
+            accent = (140, 195, 225) if piece.color == chess.WHITE else (130, 165, 125)
+            (cx_r, cy_r, rad_r), (x0_r, y0_r, x1_r, y1_r) = shapes[piece.piece_type]
+            cx, cy, rad = round(cx_r * step), round(cy_r * step), round(rad_r * step)
+            p0 = (round(x0_r * step), round(y0_r * step))
+            p1 = (round(x1_r * step), round(y1_r * step))
+            cv2.rectangle(tile, p0, p1, (24, 28, 24), -1)
+            cv2.rectangle(
+                tile,
+                (p0[0] + 3, p0[1] + 3),
+                (p1[0] - 3, p1[1] - 3),
+                fill,
+                -1,
+            )
+            cv2.circle(tile, (cx, cy), rad, (24, 28, 24), -1, cv2.LINE_AA)
+            cv2.circle(tile, (cx, cy), max(2, rad - 3), fill, -1, cv2.LINE_AA)
+            cv2.circle(tile, (cx, cy), max(1, rad // 3), accent, -1, cv2.LINE_AA)
+            cv2.putText(
+                tile,
+                piece.symbol().upper(),
+                (step // 2 - 7, p1[1] - 7),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (28, 32, 28),
+                2,
+                cv2.LINE_AA,
+            )
+    return image
+
+
+def test_illustrated_bright_tile_theme_learns_colors_and_orientation(
+    tmp_path: Path,
+) -> None:
+    start_board = chess.Board()
+    img_white = _render_illustrated_custom_theme(start_board, orientation="white")
+    img_black = _render_illustrated_custom_theme(start_board, orientation="black")
+
+    assert TemplateRecognizer.infer_orientation_from_position(img_white, start_board) == "white"
+    assert TemplateRecognizer.infer_orientation_from_position(img_black, start_board) == "black"
+
+    opening = TemplateRecognizer.infer_opening_position(img_white)
+    assert opening is not None
+    assert opening.fen == chess.STARTING_FEN
+    assert opening.orientation == "white"
+
+    recognizer = TemplateRecognizer(tmp_path / "calibration.npz")
+    recognizer.calibrate(img_white, chess.STARTING_FEN, "black")
+    assert recognizer.orientation == "white"
+
+    moved = chess.Board()
+    moved.push_uci("e2e4")
+    moved.push_uci("c7c5")
+    moved.push_uci("g1f3")
+    moved_img = _render_illustrated_custom_theme(moved, orientation="white")
+    rec = recognizer.recognize(moved_img)
+    colors = recognizer.recognize_piece_colors(moved_img)
+    assert rec.board_fen == moved.board_fen()
+    assert rec.confidence > 0.90
+    assert colors.white == moved.occupied_co[chess.WHITE]
+    assert colors.black == moved.occupied_co[chess.BLACK]
+
+
+def test_infer_opening_position_learns_zero_to_three_plies_without_calibration() -> None:
+    after_two = cv2.imread(str(FIXTURE_DIR / "new_theme_after_e4_d5.png"))
+    black_three = cv2.imread(str(FIXTURE_DIR / "black_view_after_nc3_d5_nf3.png"))
+    midgame = cv2.imread(str(FIXTURE_DIR / "lichess_before.png"))
+    assert after_two is not None and black_three is not None and midgame is not None
+
+    det_two = TemplateRecognizer.infer_opening_position(after_two, max_plies=4)
+    assert det_two is not None
+    assert det_two.orientation == "white"
+    assert det_two.board_fen == "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR"
+    assert det_two.moves_uci == ("e2e4", "d7d5")
+
+    det_three = TemplateRecognizer.infer_opening_position(black_three, max_plies=4)
+    assert det_three is not None
+    assert det_three.orientation == "black"
+    assert det_three.board_fen == "rnbqkbnr/ppp1pppp/8/3p4/8/2N2N2/PPPPPPPP/R1BQKB1R"
+    assert set(det_three.moves_uci) == {"g1f3", "d7d5", "b1c3"}
+    assert det_three.moves_uci[-1] == "b1c3"
+
+    assert TemplateRecognizer.infer_opening_position(midgame, max_plies=4) is None
+
+
+def test_multi_theme_bank_remembers_and_restores_previous_theme_midgame(
+    tmp_path: Path,
+) -> None:
+    cal_path = tmp_path / "calibration.npz"
+    theme_a_start = cv2.imread(str(FIXTURE_DIR / "new_theme_start.png"))
+    theme_a_midgame = cv2.imread(str(FIXTURE_DIR / "long_game_after_d7_b6.png"))
+    assert theme_a_start is not None and theme_a_midgame is not None
+    theme_b_start = _render_illustrated_custom_theme(chess.Board(), orientation="white")
+
+    recognizer = TemplateRecognizer(cal_path)
+    recognizer.calibrate(theme_a_start, chess.STARTING_FEN, "white")
+    recognizer.calibrate(theme_b_start, chess.STARTING_FEN, "white")
+    assert recognizer.theme_count == 2
+
+    reloaded = TemplateRecognizer(cal_path)
+    assert reloaded.theme_count == 2
+    assert reloaded.select_best_theme(theme_a_midgame) is True
+    rec = reloaded.recognize(theme_a_midgame)
+    assert rec.board_fen == "2kr1b1r/ppp1pppp/qn3n2/8/3P4/2NQ4/PPP2PPP/R1B1K2R"
+    assert rec.confidence > 0.88
+
+

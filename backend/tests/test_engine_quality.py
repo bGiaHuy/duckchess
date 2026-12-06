@@ -1,7 +1,12 @@
 import chess
 
 from app.engine.service import StockfishService
-
+from app.desktop.openings import (
+    BLACK_OPENINGS,
+    WHITE_OPENINGS,
+    _BLACK_BOOK_LINES,
+    _WHITE_BOOK_LINES,
+)
 
 def line(
     move: str,
@@ -18,8 +23,7 @@ def line(
         "pv": pv or [move],
     }
 
-
-def test_forced_mate_only_move_is_brilliant_for_white() -> None:
+def test_forced_mate_without_sacrifice_is_best_not_brilliant() -> None:
     quality, reason = StockfishService._classify_best_move_quality(
         chess.Board(),
         [
@@ -28,13 +32,10 @@ def test_forced_mate_only_move_is_brilliant_for_white() -> None:
         ],
     )
 
-    assert quality == "brilliant"
-    assert reason is not None
+    assert (quality, reason) == ("best", None)
 
-
-def test_forced_mate_uses_the_side_to_move_for_black() -> None:
     board = chess.Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1")
-    quality, _reason = StockfishService._classify_best_move_quality(
+    quality, reason = StockfishService._classify_best_move_quality(
         board,
         [
             line("e7e5", depth=18, score_type="mate", value=-4),
@@ -42,8 +43,113 @@ def test_forced_mate_uses_the_side_to_move_for_black() -> None:
         ],
     )
 
+    assert (quality, reason) == ("best", None)
+
+def test_sacrificial_forced_mate_is_brilliant_for_white_and_black() -> None:
+    white_board = chess.Board("5rk1/5ppp/8/8/8/2B2Q2/5PPP/4R2K w - - 0 1")
+    quality, _reason = StockfishService._classify_best_move_quality(
+        white_board,
+        [
+            line(
+                "f3f7",
+                depth=18,
+                score_type="mate",
+                value=2,
+                pv=["f3f7", "g8f7"],
+            ),
+            line("e1e8", depth=18, score_type="cp", value=10),
+        ],
+    )
+
     assert quality == "brilliant"
 
+    black_board = chess.Board("4r2k/5ppp/2b2q2/8/8/8/5PPP/5RK1 b - - 0 1")
+    quality, _reason = StockfishService._classify_best_move_quality(
+        black_board,
+        [
+            line(
+                "f6f2",
+                depth=18,
+                score_type="mate",
+                value=-2,
+                pv=["f6f2", "g1f2"],
+            ),
+            line("e8e2", depth=18, score_type="cp", value=-10),
+        ],
+    )
+
+    assert quality == "brilliant"
+
+def test_direct_piece_sacrifice_is_brilliant() -> None:
+    board = chess.Board("r1bq1rk1/ppp2ppp/2n5/3np3/1b6/2NB1N2/PPPP1PPP/R1BQK2R w KQ - 0 1")
+    quality, _reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "d3h7",
+                depth=18,
+                score_type="cp",
+                value=220,
+                pv=["d3h7", "g8h7"],
+            ),
+            line("e1g1", depth=18, score_type="cp", value=15),
+        ],
+    )
+
+    assert quality == "brilliant"
+
+def test_indirect_hanging_rook_sacrifice_is_brilliant() -> None:
+    board = chess.Board("4k3/4q3/8/8/8/5N2/4R3/6K1 w - - 0 1")
+    quality, _reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "f3g5",
+                depth=18,
+                score_type="cp",
+                value=210,
+                pv=["f3g5", "e7e2"],
+            ),
+            line("e2e1", depth=18, score_type="cp", value=0),
+        ],
+    )
+
+    assert quality == "brilliant"
+
+def test_overkill_or_losing_sacrifice_is_not_brilliant() -> None:
+    board = chess.Board("r1bq1rk1/ppp2ppp/2n5/3np3/1b6/2NB1N2/PPPP1PPP/R1BQK2R w KQ - 0 1")
+
+    quality, reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "d3h7",
+                depth=18,
+                score_type="cp",
+                value=620,
+                pv=["d3h7", "g8h7"],
+            ),
+            line("e1g1", depth=18, score_type="cp", value=480),
+        ],
+    )
+
+    assert (quality, reason) == ("best", None)
+
+    quality, reason = StockfishService._classify_best_move_quality(
+        board,
+        [
+            line(
+                "d3h7",
+                depth=18,
+                score_type="cp",
+                value=-120,
+                pv=["d3h7", "g8h7"],
+            ),
+            line("e1g1", depth=18, score_type="cp", value=-220),
+        ],
+    )
+
+    assert (quality, reason) == ("best", None)
 
 def test_small_multipv_gap_remains_a_normal_best_move() -> None:
     quality, reason = StockfishService._classify_best_move_quality(
@@ -58,7 +164,6 @@ def test_small_multipv_gap_remains_a_normal_best_move() -> None:
     assert quality == "best"
     assert reason is None
 
-
 def test_large_gap_without_forcing_or_sacrifice_is_not_brilliant() -> None:
     quality, reason = StockfishService._classify_best_move_quality(
         chess.Board(),
@@ -70,7 +175,6 @@ def test_large_gap_without_forcing_or_sacrifice_is_not_brilliant() -> None:
 
     assert quality == "best"
     assert reason is None
-
 
 def test_four_suggestions_prioritize_the_three_close_scores_for_black() -> None:
     board = chess.Board()
@@ -92,7 +196,6 @@ def test_four_suggestions_prioritize_the_three_close_scores_for_black() -> None:
         ("c7c5", "best"), ("e7e5", "best"), ("e7e6", "best"), ("c7c6", "good"),
     ]
 
-
 def test_one_top_move_can_be_followed_by_three_good_alternatives() -> None:
     suggestions = StockfishService._build_move_suggestions(
         chess.Board(),
@@ -107,7 +210,6 @@ def test_one_top_move_can_be_followed_by_three_good_alternatives() -> None:
     )
 
     assert [item["category"] for item in suggestions] == ["best", "good", "good", "good"]
-
 
 def test_brilliant_exact_move_stays_first_and_replaces_best_color() -> None:
     board = chess.Board()
@@ -126,7 +228,6 @@ def test_brilliant_exact_move_stays_first_and_replaces_best_color() -> None:
     assert suggestions[0]["move"] == "e2e4"
     assert suggestions[0]["category"] == "brilliant"
     assert suggestions[0]["reason"] == "Chuỗi thắng bắt buộc"
-
 
 def test_rare_near_best_forcing_sacrifice_is_prioritized_over_good_moves() -> None:
     board = chess.Board("4k2r/8/8/8/7p/8/8/3QK3 w - - 0 1")
@@ -155,4 +256,3 @@ def test_rare_near_best_forcing_sacrifice_is_prioritized_over_good_moves() -> No
         ("d1h5", "brilliant"),
         ("d1d7", "good"),
     ]
-

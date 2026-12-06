@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import os
 import queue
+import sys
 import threading
 import time
 from concurrent.futures import CancelledError
@@ -67,6 +70,7 @@ class AnalysisRequest:
     multipv: int
     cancelled: threading.Event
     premove_board: chess.Board | None = None
+    elo: int | None = None
 
 
 def find_mating_premove(
@@ -185,8 +189,15 @@ class DesktopAnalyzerWorker:
         self.signals = DesktopWorkerSignals()
         self._commands: queue.Queue[WorkerCommand] = queue.Queue()
         self._shutdown = threading.Event()
+        self._demo_recording = threading.Event()
         self._thread = threading.Thread(target=self._run, name="chessai-desktop-worker", daemon=True)
         self._thread.start()
+
+    def set_demo_recording_mode(self, enabled: bool) -> None:
+        if enabled:
+            self._demo_recording.set()
+        else:
+            self._demo_recording.clear()
 
     def set_region(self, region: ScreenRegion) -> None:
         self._commands.put(WorkerCommand("region", {"region": region}))
@@ -234,6 +245,15 @@ class DesktopAnalyzerWorker:
             )
         )
 
+    def set_analysis_elo(self, elo: int | None, *, reanalyze: bool = True) -> None:
+        clamped = None if elo is None else max(1320, min(3190, int(elo)))
+        self._commands.put(
+            WorkerCommand(
+                "analysis_elo",
+                {"elo": clamped, "reanalyze": reanalyze},
+            )
+        )
+
     def close(self, timeout: float = 4.0) -> None:
         self._shutdown.set()
         self._commands.put(WorkerCommand("shutdown", {}))
@@ -258,6 +278,7 @@ class DesktopAnalyzerWorker:
         failed_legal_sync_key: tuple[object, ...] | None = None
         board_region: BoardRegion | None = None
         analysis_time_ms = self.config.default_movetime_ms
+        analysis_elo: int | None = None
         analysis_requests: queue.Queue[AnalysisRequest | None] = queue.Queue(maxsize=1)
         analysis_shutdown = threading.Event()
         latest_request: AnalysisRequest | None = None
@@ -337,11 +358,13 @@ class DesktopAnalyzerWorker:
                             if hint is not None and not request.cancelled.is_set():
                                 self.signals.premove_ready.emit(request.fen, *hint)
                             continue
+                        kwargs = {"elo": request.elo} if request.elo is not None else {}
                         result = engine.analyze_sync(
                             request.fen,
                             movetime_ms=request.movetime_ms,
                             multipv=request.multipv,
                             cancel_event=request.cancelled,
+                            **kwargs,
                         )
                         if request.cancelled.is_set():
                             continue
@@ -399,11 +422,16 @@ class DesktopAnalyzerWorker:
                 movetime_ms=analysis_time_ms,
                 multipv=self.config.default_multipv,
                 cancelled=threading.Event(),
+                        elo=analysis_elo,
             )
             analysis_requests.put_nowait(latest_request)
             seconds = analysis_time_ms / 1000
             self.signals.status_changed.emit(
-                f"Stockfish đang phân tích {seconds:g} giây…"
+                (
+                    f"Stockfish (Elo {analysis_elo}) đang phân tích {seconds:g} giây…"
+                    if analysis_elo is not None
+                    else f"Stockfish đang phân tích {seconds:g} giây…"
+                )
             )
 
         self.signals.state_changed.emit(game.snapshot().to_dict())
@@ -528,13 +556,17 @@ class DesktopAnalyzerWorker:
                             analysis_time_ms = int(command.payload["movetime_ms"])
                             if command.payload["reanalyze"]:
                                 analyze()
+                        elif command.kind == "analysis_elo":
+                            analysis_elo = command.payload["elo"]
+                            if command.payload["reanalyze"]:
+                                analyze()
                         elif command.kind == "calibrate":
                             if region is None:
                                 self.signals.error.emit("Chưa chọn vùng màn hình")
                                 continue
                             try:
                                 frame = extract_board_frame(
-                                    self._grab(capturer, region),
+                                    self._grab_live(capturer, region),
                                     force_locate=True,
                                 )
                                 self.signals.status_changed.emit("Đang hiệu chỉnh 64 ô…")
@@ -575,7 +607,7 @@ class DesktopAnalyzerWorker:
                                         )
 
                                 if best_candidate is None and region is not None:
-                                    existing = self._grab(capturer, region)
+                                    existing = self._grab_live(capturer, region)
                                     if recognizer.board_pattern_score(existing) >= 1.8:
                                         best_candidate = (2.0, region, existing)
 
@@ -594,55 +626,128 @@ class DesktopAnalyzerWorker:
                                 )
 
                                 starting_board = chess.Board()
+                                opening = recognizer.infer_opening_position(
+                                    board_frame,
+                                    max_plies=4,
+                                )
+                                if opening is not None:
+                                    metadata = recognizer.calibrate(
+                                        board_frame,
+                                        opening.fen,
+                                        opening.orientation,
+                                    )
+                                    snapshot = game.reset(chess.STARTING_FEN)
+                                    sans: list[str] = []
+                                    for uci in opening.moves_uci:
+                                        snapshot = game.apply_uci(uci)
+                                        if snapshot.last_move_san:
+                                            sans.append(snapshot.last_move_san)
+                                    running = True
+                                    reset_filter()
+                                    next_capture = 0.0
+                                    self.signals.calibration_ready.emit(metadata)
+                                    self.signals.orientation_changed.emit(recognizer.orientation)
+                                    self.signals.state_changed.emit(snapshot.to_dict())
+                                    self.signals.running_changed.emit(True)
+                                    self.signals.recognition_ready.emit(
+                                        {
+                                            "status": "advanced" if opening.moves_uci else "reset",
+                                            "confidence": metadata["confidence"],
+                                            "board_fen": snapshot.board_fen,
+                                            "move": snapshot.last_move,
+                                            "san": snapshot.last_move_san,
+                                            "moves": list(opening.moves_uci),
+                                            "sans": sans,
+                                            "detail": (
+                                                "Đã tự học bộ cờ mới từ khai cuộc và đồng bộ ván đấu"
+                                                if opening.moves_uci
+                                                else "Đã tự tìm bàn cờ và đồng bộ ván mới"
+                                            ),
+                                        }
+                                    )
+                                    analyze(frame_verified=True)
+                                    continue
+
                                 if recognizer.looks_like_standard_start(board_frame):
                                     inferred_ori = recognizer.infer_orientation_from_position(
                                         board_frame, starting_board
                                     )
-                                    same_theme_start = False
-                                    if recognizer.calibrated and inferred_ori is None:
-                                        occ = recognizer.recognize_occupancy(board_frame)
-                                        same_theme_start = (
-                                            occ.confidence >= 0.80
-                                            and int(occ.occupied).bit_count() == 32
+                                    target_ori = inferred_ori or recognizer.orientation
+                                    metadata = recognizer.calibrate(
+                                        board_frame,
+                                        chess.STARTING_FEN,
+                                        target_ori,
+                                    )
+                                    snapshot = game.reset(chess.STARTING_FEN)
+                                    running = True
+                                    reset_filter()
+                                    next_capture = 0.0
+                                    self.signals.calibration_ready.emit(metadata)
+                                    self.signals.orientation_changed.emit(recognizer.orientation)
+                                    self.signals.state_changed.emit(snapshot.to_dict())
+                                    self.signals.running_changed.emit(True)
+                                    self.signals.recognition_ready.emit(
+                                        {
+                                            "status": "reset",
+                                            "confidence": metadata["confidence"],
+                                            "board_fen": snapshot.board_fen,
+                                            "move": None,
+                                            "san": None,
+                                            "moves": [],
+                                            "sans": [],
+                                            "detail": "Đã tự tìm bàn cờ và đồng bộ ván mới",
+                                        }
+                                    )
+                                    analyze(frame_verified=True)
+                                    continue
+
+                                recognizer.select_best_theme(board_frame)
+
+                                # If the user switched theme mid-game while the
+                                # authoritative position on screen has not moved,
+                                # adapt templates directly from the known position.
+                                live_board = game.board_copy()
+                                if len(live_board.piece_map()) >= 10:
+                                    need_midgame_adapt = not recognizer.calibrated
+                                    if not need_midgame_adapt:
+                                        try:
+                                            probe_rec = recognizer.recognize(board_frame)
+                                            need_midgame_adapt = probe_rec.confidence < 0.78
+                                        except RecognitionError:
+                                            need_midgame_adapt = True
+                                    if need_midgame_adapt:
+                                        opp_ori: Literal["white", "black"] = (
+                                            "black"
+                                            if recognizer.orientation == "white"
+                                            else "white"
                                         )
-                                    if (
-                                        not recognizer.calibrated
-                                        or inferred_ori is not None
-                                        or same_theme_start
-                                    ):
-                                        target_ori = inferred_ori or recognizer.orientation
-                                        metadata = recognizer.calibrate(
-                                            board_frame,
-                                            chess.STARTING_FEN,
-                                            target_ori,
-                                        )
-                                        snapshot = game.reset(chess.STARTING_FEN)
-                                        running = True
-                                        reset_filter()
-                                        next_capture = 0.0
-                                        self.signals.calibration_ready.emit(metadata)
-                                        self.signals.orientation_changed.emit(recognizer.orientation)
-                                        self.signals.state_changed.emit(snapshot.to_dict())
-                                        self.signals.running_changed.emit(True)
-                                        self.signals.recognition_ready.emit(
-                                            {
-                                                "status": "reset",
-                                                "confidence": metadata["confidence"],
-                                                "board_fen": snapshot.board_fen,
-                                                "move": None,
-                                                "san": None,
-                                                "moves": [],
-                                                "sans": [],
-                                                "detail": "Đã tự tìm bàn cờ và đồng bộ ván mới",
-                                            }
-                                        )
-                                        analyze(frame_verified=True)
-                                        continue
+                                        for cand_ori in (recognizer.orientation, opp_ori):
+                                            uncal = recognizer.extract_uncalibrated_colors(
+                                                board_frame, cand_ori
+                                            )
+                                            if (
+                                                uncal is not None
+                                                and uncal.confidence >= 0.70
+                                                and int(uncal.white)
+                                                == int(live_board.occupied_co[chess.WHITE])
+                                                and int(uncal.black)
+                                                == int(live_board.occupied_co[chess.BLACK])
+                                            ):
+                                                metadata = recognizer.calibrate(
+                                                    board_frame,
+                                                    live_board.fen(),
+                                                    cand_ori,
+                                                )
+                                                self.signals.calibration_ready.emit(metadata)
+                                                self.signals.orientation_changed.emit(
+                                                    recognizer.orientation
+                                                )
+                                                break
 
                                 if not recognizer.calibrated:
                                     self.signals.error.emit(
-                                        "Chưa có mẫu quân cờ. Hãy mở bàn cờ ở vị trí xuất phát "
-                                        "(ván mới) rồi bấm Đồng bộ ván đấu để tự hiệu chỉnh."
+                                        "Chưa có mẫu quân cờ cho giao diện này. Hãy mở bàn cờ "
+                                        "ở đầu ván (0–2 nước đầu) rồi bấm Đồng bộ ván đấu để tự học bộ cờ."
                                     )
                                     continue
 
@@ -689,7 +794,7 @@ class DesktopAnalyzerWorker:
                     next_capture = now + 0.1
 
                     try:
-                        frame = extract_board_frame(self._grab(capturer, region))
+                        frame = extract_board_frame(self._grab_live(capturer, region))
                         small = cv2.resize(frame, (96, 96), interpolation=cv2.INTER_AREA)
                         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
@@ -731,6 +836,12 @@ class DesktopAnalyzerWorker:
 
                         with recognizer.frame_cache(candidate_frame):
                             recognition = recognizer.recognize(candidate_frame)
+                            if (
+                                recognition.confidence < 0.80
+                                and not recognizer.check_standard_start(candidate_frame)
+                                and recognizer.select_best_theme(candidate_frame)
+                            ):
+                                recognition = recognizer.recognize(candidate_frame)
                             occupancy = recognizer.recognize_occupancy(candidate_frame)
                             piece_colors = recognizer.recognize_piece_colors(candidate_frame)
                             starting_board = chess.Board()
@@ -1439,10 +1550,133 @@ class DesktopAnalyzerWorker:
             analysis_thread.join(timeout=2.0)
             self.signals.running_changed.emit(False)
 
+    def _grab_live(self, capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
+        if self._demo_recording.is_set() and sys.platform == "win32":
+            underlying = self._grab_underlying_window(region)
+            if underlying is not None:
+                return underlying
+        return DesktopAnalyzerWorker._grab(capturer, region) if type(self)._grab is not DesktopAnalyzerWorker._grab else self._grab(capturer, region)
+
     @staticmethod
     def _grab(capturer: mss.mss, region: ScreenRegion) -> np.ndarray:
         bgra = np.asarray(capturer.grab(region.as_mss()))
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+
+    @staticmethod
+    def _grab_underlying_window(region: ScreenRegion) -> np.ndarray | None:
+        """Capture the target window underneath the overlay using Win32 PrintWindow."""
+        try:
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            own_pid = os.getpid()
+            cx = region.left + region.width // 2
+            cy = region.top + region.height // 2
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", ctypes.c_uint32),
+                    ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32),
+                    ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16),
+                    ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32),
+                    ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32),
+                    ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32),
+                ]
+
+            found: list[tuple[int, RECT]] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    return True
+                pid = ctypes.c_uint32(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == own_pid:
+                    return True
+                rect = RECT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return True
+                if rect.right - rect.left < region.width // 2 or rect.bottom - rect.top < region.height // 2:
+                    return True
+                if rect.left <= cx <= rect.right and rect.top <= cy <= rect.bottom:
+                    found.append((hwnd, rect))
+                    return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            if not found:
+                return None
+
+            hwnd, win_rect = found[0]
+            win_w = win_rect.right - win_rect.left
+            win_h = win_rect.bottom - win_rect.top
+            if win_w <= 0 or win_h <= 0:
+                return None
+
+            hwnd_dc = user32.GetWindowDC(hwnd)
+            if not hwnd_dc:
+                return None
+            mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = win_w
+            bmi.biHeight = -win_h  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+
+            bits = ctypes.c_void_p()
+            h_bitmap = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            if not h_bitmap:
+                gdi32.DeleteDC(mem_dc)
+                user32.ReleaseDC(hwnd, hwnd_dc)
+                return None
+
+            old_obj = gdi32.SelectObject(mem_dc, h_bitmap)
+            PW_RENDERFULLCONTENT = 0x00000002
+            ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
+            if not ok:
+                ok = user32.PrintWindow(hwnd, mem_dc, 0)
+
+            buf = None
+            if ok and bits.value:
+                raw = (ctypes.c_uint8 * (win_w * win_h * 4)).from_address(bits.value)
+                buf = np.frombuffer(raw, dtype=np.uint8).reshape((win_h, win_w, 4)).copy()
+
+            gdi32.SelectObject(mem_dc, old_obj)
+            gdi32.DeleteObject(h_bitmap)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(hwnd, hwnd_dc)
+
+            if buf is None:
+                return None
+
+            x0 = region.left - win_rect.left
+            y0 = region.top - win_rect.top
+            x1 = x0 + region.width
+            y1 = y0 + region.height
+            if x0 < 0 or y0 < 0 or x1 > win_w or y1 > win_h:
+                return None
+
+            crop = buf[y0:y1, x0:x1]
+            bgr = cv2.cvtColor(crop, cv2.COLOR_BGRA2BGR)
+            if float(bgr.mean()) < 1.0:
+                return None
+            return bgr
+        except Exception:
+            return None
 
     @staticmethod
     def _grab_monitors(capturer: mss.mss) -> list[tuple[dict[str, int], np.ndarray]]:
